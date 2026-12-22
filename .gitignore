@@ -4,3 +4,6 @@ __pycache__/
 workspace_projects/
 tests/_tmp/
 .DS_Store
+.env
+.env.*
+*.key

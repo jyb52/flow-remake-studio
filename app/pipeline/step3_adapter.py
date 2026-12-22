@@ -3,14 +3,11 @@ from __future__ import annotations
 """
 Pluggable Step 3 Video Generation Adapter Architecture.
 
-Default workflow uses Google Flow (https://flow.google.com) via Task Pack export + drag-and-drop import,
-because Google Flow's web studio (Omni Flash 1.2 / Veo 3.1 Lite / Nano Banana 3) has no public API.
-
-Developers optimizing on top of this open-source project can implement `VideoGeneratorAdapter`
-to plug in:
-  1. Official Gemini API (`google-genai` SDK: gemini-omni-1.2-flash / Veo / Nano Banana)
-  2. Local ComfyUI API (Wan-Animate-2 / VACE / Go-with-the-Flow / SCAIL-2)
-  3. Local WanGP / MiniMax-H3 (Ref2VA) inference server
+Supports:
+  1. `GoogleFlowManualAdapter`: Export Task Pack ZIP -> generate in flow.google.com -> upload MP4s back.
+  2. `OfficialGeminiAPIAdapter`: 1-click automated generation via official `google-genai` SDK
+     (`gemini-omni-1.2-flash` + `gemini-nano-banana-3`).
+  3. `ComfyUILocalAdapterStub`: Extension hook for local ComfyUI (Wan-Animate-2 / SCAIL-2 / VACE / MiniMax-H3).
 """
 
 from abc import ABC, abstractmethod
@@ -18,6 +15,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from ..models import ProjectData, ShotInfo
+from .gemini_engine import generate_shot_video_via_api
 
 
 class VideoGeneratorAdapter(ABC):
@@ -53,6 +51,32 @@ class GoogleFlowManualAdapter(VideoGeneratorAdapter):
         )
 
 
+class OfficialGeminiAPIAdapter(VideoGeneratorAdapter):
+    """1-click official Gemini API adapter powered by Gemini Omni 1.2 Flash (`gemini-omni-1.2-flash`)."""
+
+    name = "gemini_omni_api"
+
+    def __init__(self, resolution: str = "720p", mode_override: Optional[str] = None):
+        self.resolution = resolution
+        self.mode_override = mode_override
+
+    def generate_shot(
+        self,
+        project: ProjectData,
+        shot: ShotInfo,
+        project_dir: Path,
+        output_path: Path,
+    ) -> Path:
+        rel_out = generate_shot_video_via_api(
+            project=project,
+            shot=shot,
+            project_dir=project_dir,
+            resolution=self.resolution,
+            mode_override=self.mode_override,
+        )
+        return project_dir / rel_out
+
+
 class ComfyUILocalAdapterStub(VideoGeneratorAdapter):
     """
     Extension stub for developers who want to automate Step 3 locally with
@@ -80,5 +104,6 @@ class ComfyUILocalAdapterStub(VideoGeneratorAdapter):
 
 ADAPTER_REGISTRY: Dict[str, VideoGeneratorAdapter] = {
     GoogleFlowManualAdapter.name: GoogleFlowManualAdapter(),
+    OfficialGeminiAPIAdapter.name: OfficialGeminiAPIAdapter(),
     ComfyUILocalAdapterStub.name: ComfyUILocalAdapterStub(),
 }

@@ -70,6 +70,13 @@ pip install -r requirements.txt
 uvicorn app.main:app --host 127.0.0.1 --port 8765 --reload
 ```
 
+### 4. 可选：启用 Gemini API 一键全自动引擎（无需手动切网页）
+* 在网页右上角点击 **`🔑 Gemini API: 未配置`**，粘贴你的 `GEMINI_API_KEY`（或在环境变量中设置 `export GEMINI_API_KEY=...`），即可在工作台内直接调用 Google Flow 同源底层模型：
+  * **第 2 步**：一键调用 **`gemini-nano-banana-3`** / **`gemini-nano-banana-2.1`** 自动改全镜头首帧；
+  * **第 3 步**：一键调用 **`gemini-omni-1.2-flash`**（支持 `360p/720p/1080p/4k`）按原镜头 1:1 运镜与参考图自动生成单镜头；
+  * **第 4 步**：自动调用 **`gemini-4-hydrogen`** 对衣服版型、图案与人脸进行 AI 视觉质检，并合成带物理转场与原音轨的最终成片。
+* *安全提示：`.env` 已被加入 `.gitignore`，切勿将任何 API Key 提交到公开仓库。*
+
 ---
 
 ## 三、二次开发与开源优化切入点（面向开发者）

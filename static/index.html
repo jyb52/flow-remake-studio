@@ -20,11 +20,51 @@
     <div class="project-controls">
       <select id="projectSelect" title="切换项目"></select>
       <button id="newProjectBtn" class="btn btn-secondary">+ 新建项目</button>
+      <button id="apiConfigBtn" class="btn btn-secondary">🔑 Gemini API: 未配置</button>
       <a href="https://flow.google.com" target="_blank" rel="noopener" class="btn btn-accent">
         打开 Google Flow ↗
       </a>
     </div>
   </header>
+
+  <div id="apiModal" class="modal-backdrop hidden">
+    <div class="modal-card">
+      <div class="card-header">
+        <h2>🔑 Gemini API 全自动引擎配置</h2>
+        <button id="closeApiModalBtn" class="btn btn-secondary btn-sm">✕</button>
+      </div>
+      <div class="tip-box" style="margin-top:0;margin-bottom:14px;">
+        配置 <code>GEMINI_API_KEY</code> 后，可在本工具内直接一键调用 Google Flow 同源底层模型：<b>Nano Banana 3</b>（改首帧）+ <b>Gemini Omni 1.2 Flash</b>（视频复刻）+ <b>Gemini 4 Hydrogen</b>（服装/人脸视觉质检）。不配置也可 100% 免费导出任务包手动去 flow.google.com 生成。
+      </div>
+      <div class="form-group">
+        <label>Gemini API Key（不会写入项目文件或 Git）</label>
+        <input type="password" id="apiKeyInput" placeholder="输入 AIza... 或 AQ.... 密钥" />
+      </div>
+      <div class="grid-2">
+        <div class="form-group">
+          <label>第 2 步改首帧模型</label>
+          <select id="apiImageModel">
+            <option value="gemini-nano-banana-3">Nano Banana 3 (最高精度，推荐)</option>
+            <option value="gemini-nano-banana-2.1">Nano Banana 2.1 (高速高性价比)</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>第 3 步 Omni 1.2 Flash 输出分辨率</label>
+          <select id="apiVideoResolution">
+            <option value="360p">360p（超低成本快速测款）</option>
+            <option value="720p" selected>720p（默认平衡推荐）</option>
+            <option value="1080p">1080p（商业高清）</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-group checkbox-stack" style="margin-top:4px;">
+        <label><input type="checkbox" id="saveApiEnvCheck" /> 同时保存到本机 <code>.env</code> 文件（已被 .gitignore 忽略，重启不丢失）</label>
+      </div>
+      <div class="panel-footer">
+        <button id="saveApiConfigBtn" class="btn btn-accent full-width">保存并启用 Gemini API 引擎</button>
+      </div>
+    </div>
+  </div>
 
   <nav class="stepper" id="stepper">
     <button class="step-tab active" data-step="1">
@@ -191,16 +231,19 @@
 
       <div class="card mt-16">
         <div class="card-header">
-          <h2>2B. 逐镜首帧锚定（用 Google Flow 的 Nano Banana 3 / Pro 改首帧）</h2>
-          <span class="badge badge-muted">锁死姿势构图，提前肉眼核对衣服版型</span>
+          <h2>2B. 逐镜首帧锚定（Nano Banana 3 / Pro 改首帧）</h2>
+          <div class="header-actions">
+            <button id="apiEditAllFramesBtn" class="btn btn-accent btn-sm">✨ API 一键批量改全部首帧</button>
+            <span class="badge badge-muted">锁死姿势构图，提前核对衣服版型</span>
+          </div>
         </div>
         <div class="tip-box">
-          <strong>📌 操作方式：</strong>下载每个镜头的「原片首帧」→ 在 Google Flow 切换到图片模型（Nano Banana 3 / Pro），同时上传原片首帧 + 你的模特/服装/背景图 → 粘贴下方提示词生成改后首帧 → 传回这里锁定锚点。
+          <strong>📌 两种操作方式：</strong>① 已配置 Gemini API 时，直接点「✨ API 一键改此首帧」全自动生成；② 使用 Google Flow 网页积分时，下载「原片首帧」+ 复制提示词到 flow.google.com 图片模式生成后传回。
         </div>
         <div id="step2ShotList" class="shot-cards"></div>
         <div class="panel-footer">
           <button class="btn btn-secondary" onclick="goToStep(1)">← 返回第 1 步</button>
-          <button class="btn btn-primary" onclick="goToStep(3)">下一步：导出 Google Flow 任务包并生成视频 →</button>
+          <button class="btn btn-primary" onclick="goToStep(3)">下一步：导出 Google Flow 任务包或 API 生成视频 →</button>
         </div>
       </div>
     </section>
@@ -209,8 +252,9 @@
     <section id="step-3" class="step-panel">
       <div class="card highlight-card">
         <div class="card-header">
-          <h2>3A. 一键打包 Google Flow 素材与提示词任务包</h2>
+          <h2>3A. Google Flow 任务包导出 / Gemini API 一键全自动生成</h2>
           <div class="header-actions">
+            <button id="apiRunAllBtn" class="btn btn-primary">🚀 API 一键全自动跑完（第2→3→4步）</button>
             <button id="exportPackBtn" class="btn btn-accent">📦 导出 Google Flow 任务包 (.zip)</button>
             <a id="downloadPackLink" class="btn btn-secondary hidden" download>⬇️ 重新下载 ZIP</a>
           </div>

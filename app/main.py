@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import shutil
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 
 from .models import (
     AnalyzeRequest,
@@ -16,6 +17,16 @@ from .models import (
     TransitionInfo,
     UpdateAssetsRequest,
     UpdateShotRequest,
+)
+from .pipeline.gemini_engine import (
+    DEFAULT_IMAGE_MODEL,
+    DEFAULT_VIDEO_MODEL,
+    generate_edited_keyframe_via_api,
+    generate_shot_video_via_api,
+    get_api_key,
+    run_gemini_vlm_qa,
+    sanitize_error,
+    set_runtime_api_key,
 )
 from .pipeline.step1_analyzer import TRANSITION_LABELS, analyze_video_step1
 from .pipeline.step2_prompts import export_flow_task_pack, generate_all_prompts
@@ -34,7 +45,7 @@ from .storage import (
 
 app = FastAPI(
     title="Flow Remake Studio — Google Flow 1:1 真人穿搭/带货视频复刻工作台",
-    version="1.0.0",
+    version="1.1.0",
 )
 
 app.add_middleware(
@@ -47,6 +58,34 @@ app.add_middleware(
 STATIC_DIR = BASE_DIR / "static"
 STATIC_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+class GeminiConfigRequest(BaseModel):
+    api_key: str
+    save_to_local_env: bool = False
+
+
+class ApiEditFrameRequest(BaseModel):
+    frame_role: Literal["start", "end"] = "start"
+    image_model: str = DEFAULT_IMAGE_MODEL
+    image_size: Literal["1K", "2K", "4K"] = "2K"
+
+
+class ApiGenerateVideoRequest(BaseModel):
+    resolution: Literal["360p", "720p", "1080p", "4k"] = "720p"
+    mode_override: Optional[Literal["omni_v2v", "frames_to_video", "ingredients"]] = None
+    video_model: str = DEFAULT_VIDEO_MODEL
+    run_vlm_qa: bool = True
+
+
+class ApiRunAllRequest(BaseModel):
+    image_model: str = DEFAULT_IMAGE_MODEL
+    image_size: Literal["1K", "2K", "4K"] = "2K"
+    resolution: Literal["360p", "720p", "1080p", "4k"] = "720p"
+    mode_override: Optional[Literal["omni_v2v", "frames_to_video", "ingredients"]] = None
+    skip_existing_keyframes: bool = True
+    skip_existing_videos: bool = True
+    run_vlm_qa: bool = True
 
 
 def _save_upload(upload: UploadFile, dest: Path) -> None:
@@ -65,7 +104,39 @@ def index():
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "service": "Flow Remake Studio", "ffmpeg": shutil.which("ffmpeg") is not None}
+    return {
+        "status": "ok",
+        "service": "Flow Remake Studio",
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+        "gemini_api_configured": get_api_key() is not None,
+    }
+
+
+# ─────────────────────────── Gemini API Key Config (Session / Local .env) ───────────────────────────
+
+@app.get("/api/gemini/status")
+def api_gemini_status():
+    key = get_api_key()
+    return {
+        "configured": key is not None,
+        "key_hint": f"{key[:4]}...{key[-4:]}" if key and len(key) >= 10 else None,
+        "default_image_model": DEFAULT_IMAGE_MODEL,
+        "default_video_model": DEFAULT_VIDEO_MODEL,
+    }
+
+
+@app.post("/api/gemini/config")
+def api_gemini_config(req: GeminiConfigRequest):
+    cleaned = req.api_key.strip()
+    set_runtime_api_key(cleaned)
+    if req.save_to_local_env and cleaned:
+        env_path = BASE_DIR / ".env"
+        env_path.write_text(f"GEMINI_API_KEY={cleaned}\n", encoding="utf-8")
+        try:
+            env_path.chmod(0o600)
+        except OSError:
+            pass
+    return api_gemini_status()
 
 
 # ─────────────────────────── Projects CRUD ───────────────────────────
@@ -122,7 +193,6 @@ def api_upload_source_video(project_id: str, file: UploadFile = File(...)):
     _save_upload(file, dest)
 
     proj.source_video_path = rel_path
-    # Automatically run initial Step 1 analysis right after upload for smooth UX
     meta, shots = analyze_video_step1(
         dest,
         pdir,
@@ -171,7 +241,7 @@ def api_reanalyze(project_id: str, req: AnalyzeRequest):
 @app.post("/api/projects/{project_id}/assets/upload")
 def api_upload_asset(
     project_id: str,
-    asset_type: str = Form(...),  # model | garment_front | garment_back | product_detail | background
+    asset_type: str = Form(...),
     file: UploadFile = File(...),
 ):
     field_map = {
@@ -215,7 +285,7 @@ def api_update_assets(project_id: str, req: UpdateAssetsRequest):
 def api_upload_edited_frame(
     project_id: str,
     shot_id: str,
-    frame_role: str = Form("start"),  # start | end
+    frame_role: str = Form("start"),
     file: UploadFile = File(...),
 ):
     proj = load_project(project_id)
@@ -234,14 +304,67 @@ def api_upload_edited_frame(
     else:
         shot.edited_end_frame_path = rel_path
 
-    # Re-run QA if generated clip already exists
     if shot.generated_clip_path:
         shot.qa = evaluate_shot_qa(proj, shot, pdir)
     save_project(proj)
     return proj.model_dump()
 
 
-# ─────────────────────────── Step 3: Shot Settings, Flow Task Pack & Flow Clip Upload ───────────────────────────
+@app.post("/api/projects/{project_id}/shots/{shot_id}/api-edit-frame")
+def api_gemini_edit_frame(project_id: str, shot_id: str, req: ApiEditFrameRequest):
+    proj = load_project(project_id)
+    shot = next((s for s in proj.shots if s.shot_id == shot_id), None)
+    if not shot:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+    pdir = get_project_dir(project_id)
+    try:
+        out_rel = generate_edited_keyframe_via_api(
+            project=proj,
+            shot=shot,
+            project_dir=pdir,
+            frame_role=req.frame_role,
+            image_model=req.image_model,
+            image_size=req.image_size,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=sanitize_error(e))
+
+    if req.frame_role == "end":
+        shot.edited_end_frame_path = out_rel
+    else:
+        shot.edited_start_frame_path = out_rel
+    save_project(proj)
+    return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/api-edit-all-frames")
+def api_gemini_edit_all_frames(project_id: str, req: ApiEditFrameRequest):
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    if not proj.shots:
+        raise HTTPException(status_code=400, detail="请先完成第 1 步拆镜")
+    try:
+        for shot in proj.shots:
+            out_rel = generate_edited_keyframe_via_api(
+                project=proj,
+                shot=shot,
+                project_dir=pdir,
+                frame_role=req.frame_role,
+                image_model=req.image_model,
+                image_size=req.image_size,
+            )
+            if req.frame_role == "end":
+                shot.edited_end_frame_path = out_rel
+            else:
+                shot.edited_start_frame_path = out_rel
+            save_project(proj)
+    except Exception as e:
+        save_project(proj)
+        raise HTTPException(status_code=502, detail=sanitize_error(e))
+    return proj.model_dump()
+
+
+# ─────────────────────────── Step 3: Shot Settings, Flow Task Pack & Generation ───────────────────────────
 
 @app.put("/api/projects/{project_id}/shots/{shot_id}")
 def api_update_shot(project_id: str, shot_id: str, req: UpdateShotRequest):
@@ -314,10 +437,79 @@ def api_upload_flow_output(project_id: str, shot_id: str, file: UploadFile = Fil
     _save_upload(file, pdir / rel_path)
     shot.generated_clip_path = rel_path
 
-    # Automatically trigger Step 4A optical-flow & anchor QA!
-    shot.qa = evaluate_shot_qa(proj, shot, pdir)
+    vlm_hook = run_gemini_vlm_qa if get_api_key() else None
+    shot.qa = evaluate_shot_qa(proj, shot, pdir, vlm_hook=vlm_hook)
     save_project(proj)
     return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/shots/{shot_id}/api-generate-video")
+def api_gemini_generate_video(project_id: str, shot_id: str, req: ApiGenerateVideoRequest):
+    proj = load_project(project_id)
+    shot = next((s for s in proj.shots if s.shot_id == shot_id), None)
+    if not shot:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+    pdir = get_project_dir(project_id)
+    try:
+        out_rel = generate_shot_video_via_api(
+            project=proj,
+            shot=shot,
+            project_dir=pdir,
+            resolution=req.resolution,
+            mode_override=req.mode_override,
+            video_model=req.video_model,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=sanitize_error(e))
+
+    shot.generated_clip_path = out_rel
+    vlm_hook = run_gemini_vlm_qa if (req.run_vlm_qa and get_api_key()) else None
+    shot.qa = evaluate_shot_qa(proj, shot, pdir, vlm_hook=vlm_hook)
+    save_project(proj)
+    return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/api-run-all")
+def api_gemini_run_all(project_id: str, req: ApiRunAllRequest):
+    """Full 1-click automation: Step 2 Nano Banana keyframes -> Step 3 Omni 1.2 Flash videos -> Step 4 QA & Assemble."""
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    if not proj.shots:
+        raise HTTPException(status_code=400, detail="请先完成第 1 步拆镜")
+
+    try:
+        for shot in proj.shots:
+            if not (req.skip_existing_keyframes and shot.edited_start_frame_path):
+                shot.edited_start_frame_path = generate_edited_keyframe_via_api(
+                    project=proj,
+                    shot=shot,
+                    project_dir=pdir,
+                    frame_role="start",
+                    image_model=req.image_model,
+                    image_size=req.image_size,
+                )
+                save_project(proj)
+
+            if not (req.skip_existing_videos and shot.generated_clip_path):
+                shot.generated_clip_path = generate_shot_video_via_api(
+                    project=proj,
+                    shot=shot,
+                    project_dir=pdir,
+                    resolution=req.resolution,
+                    mode_override=req.mode_override,
+                )
+                vlm_hook = run_gemini_vlm_qa if (req.run_vlm_qa and get_api_key()) else None
+                shot.qa = evaluate_shot_qa(proj, shot, pdir, vlm_hook=vlm_hook)
+                save_project(proj)
+
+        final_rel, sbs_rel = assemble_final_video(proj, pdir, proj.render_settings)
+        proj.final_video_path = final_rel
+        proj.side_by_side_path = sbs_rel
+        save_project(proj)
+        return proj.model_dump()
+    except Exception as e:
+        save_project(proj)
+        raise HTTPException(status_code=502, detail=sanitize_error(e))
 
 
 # ─────────────────────────── Step 4: QA & Final Assembly ───────────────────────────
@@ -326,9 +518,10 @@ def api_upload_flow_output(project_id: str, shot_id: str, file: UploadFile = Fil
 def api_run_all_qa(project_id: str):
     proj = load_project(project_id)
     pdir = get_project_dir(project_id)
+    vlm_hook = run_gemini_vlm_qa if get_api_key() else None
     for shot in proj.shots:
         if shot.generated_clip_path:
-            shot.qa = evaluate_shot_qa(proj, shot, pdir)
+            shot.qa = evaluate_shot_qa(proj, shot, pdir, vlm_hook=vlm_hook)
     save_project(proj)
     return proj.model_dump()
 

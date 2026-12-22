@@ -1,5 +1,21 @@
 let currentProject = null;
 let allProjects = [];
+let geminiConfigured = false;
+
+async function refreshGeminiStatus() {
+  try {
+    const st = await apiFetch("/api/gemini/status");
+    geminiConfigured = !!st.configured;
+    const btn = document.getElementById("apiConfigBtn");
+    if (btn) {
+      btn.textContent = geminiConfigured
+        ? `🔑 Gemini API: 已连接 (${st.key_hint || "OK"})`
+        : "🔑 Gemini API: 未配置";
+      btn.classList.toggle("btn-accent", geminiConfigured);
+      btn.classList.toggle("btn-secondary", !geminiConfigured);
+    }
+  } catch (_) {}
+}
 
 const TRANSITION_OPTIONS = [
   { value: "hard_cut", label: "卡点硬切 (Hard Cut)" },
@@ -257,8 +273,9 @@ function renderStep2() {
             <div class="prompt-zh-note">${escapeHtml(s.keyframe_prompt_zh)}</div>
             <textarea class="prompt-area" id="kf-prompt-${s.shot_id}">${escapeHtml(s.keyframe_prompt_en)}</textarea>
             <div class="inline-actions">
-              <button class="btn btn-accent btn-sm" onclick="copyText(document.getElementById('kf-prompt-${s.shot_id}').value, 'Nano Banana 改图提示词')">📋 一键复制 Nano Banana 提示词</button>
-              <button class="btn btn-secondary btn-sm" onclick="savePromptEdit('${s.shot_id}', 'keyframe')">保存提示词修改</button>
+              <button class="btn btn-primary btn-sm" onclick="apiEditFrame('${s.shot_id}', 'start')">✨ API 一键改此首帧</button>
+              <button class="btn btn-accent btn-sm" onclick="copyText(document.getElementById('kf-prompt-${s.shot_id}').value, 'Nano Banana 改图提示词')">📋 复制 Nano Banana 提示词</button>
+              <button class="btn btn-secondary btn-sm" onclick="savePromptEdit('${s.shot_id}', 'keyframe')">保存修改</button>
               <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
                 ${s.edited_end_frame_path ? "✅ 已传改后尾帧（更换）" : "+ 可选：上传改后尾帧"}
                 <input type="file" accept="image/*" hidden onchange="uploadEditedFrame('${s.shot_id}', 'end', this.files[0])" />
@@ -269,6 +286,29 @@ function renderStep2() {
       </div>
     `)
     .join("");
+}
+
+async function apiEditFrame(shotId, role = "start") {
+  if (!geminiConfigured) {
+    document.getElementById("apiModal").classList.remove("hidden");
+    showToast("请先配置 Gemini API Key");
+    return;
+  }
+  const imageModel = document.getElementById("apiImageModel").value;
+  setLoading(true, `正在调用 ${imageModel} 为 ${shotId} 生成人景全换首帧（约需 15-30 秒）...`);
+  try {
+    currentProject = await apiFetch(`/api/projects/${currentProject.project_id}/shots/${shotId}/api-edit-frame`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ frame_role: role, image_model: imageModel, image_size: "2K" }),
+    });
+    showToast(`✨ ${shotId} 改后首帧生成完成！`);
+    renderAll();
+  } catch (e) {
+    showToast("API 改帧失败: " + e.message);
+  } finally {
+    setLoading(false);
+  }
 }
 
 async function uploadEditedFrame(shotId, role, file) {
@@ -316,7 +356,7 @@ function renderStep3() {
     .map((s) => {
       const qaBadge = s.qa && s.qa.checked
         ? `<span class="badge ${s.qa.passed ? "badge-pass" : "badge-warn"}">运镜还原 ${s.qa.camera_fidelity_score}分 · 锚点一致 ${s.qa.visual_anchor_score}分</span>`
-        : `<span class="badge badge-muted">待上传 Flow 生成结果</span>`;
+        : `<span class="badge badge-muted">待生成/回传</span>`;
 
       return `
         <div class="shot-card">
@@ -343,10 +383,10 @@ function renderStep3() {
               <div class="frame-box">
                 ${s.generated_clip_path
                   ? `<video src="${fileUrl(s.generated_clip_path)}" controls muted loop playsinline></video>`
-                  : `<div style="height:160px;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:12px;padding:8px;">在 Google Flow 生成后<br/>点击下方回传 MP4</div>`}
+                  : `<div style="height:160px;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:12px;padding:8px;">点击右侧「API 一键生成」<br/>或在 Flow 生成后回传 MP4</div>`}
                 <div class="cap">
-                  <span>Flow 生成结果</span>
-                  <label class="btn btn-primary btn-sm" style="cursor:pointer;">
+                  <span>Flow / API 结果</span>
+                  <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
                     ${s.generated_clip_path ? "更换" : "回传 MP4"}
                     <input type="file" accept="video/*" hidden onchange="uploadFlowOutput('${s.shot_id}', this.files[0])" />
                   </label>
@@ -358,8 +398,9 @@ function renderStep3() {
               <div class="prompt-zh-note">${escapeHtml(s.flow_prompt_zh)}</div>
               <textarea class="prompt-area" id="flow-prompt-${s.shot_id}">${escapeHtml(s.flow_prompt_en)}</textarea>
               <div class="inline-actions">
-                <button class="btn btn-accent btn-sm" onclick="copyText(document.getElementById('flow-prompt-${s.shot_id}').value, 'Google Flow 视频提示词')">📋 一键复制 Flow 视频提示词</button>
-                <button class="btn btn-secondary btn-sm" onclick="savePromptEdit('${s.shot_id}', 'flow')">保存提示词修改</button>
+                <button class="btn btn-primary btn-sm" onclick="apiGenerateShotVideo('${s.shot_id}')">🎬 API 一键生成此镜头</button>
+                <button class="btn btn-accent btn-sm" onclick="copyText(document.getElementById('flow-prompt-${s.shot_id}').value, 'Google Flow 视频提示词')">📋 复制 Flow 提示词</button>
+                <button class="btn btn-secondary btn-sm" onclick="savePromptEdit('${s.shot_id}', 'flow')">保存修改</button>
               </div>
             </div>
           </div>
@@ -367,6 +408,29 @@ function renderStep3() {
       `;
     })
     .join("");
+}
+
+async function apiGenerateShotVideo(shotId) {
+  if (!geminiConfigured) {
+    document.getElementById("apiModal").classList.remove("hidden");
+    showToast("请先配置 Gemini API Key");
+    return;
+  }
+  const res = document.getElementById("apiVideoResolution").value;
+  setLoading(true, `正在调用 Gemini Omni 1.2 Flash (${res}) 生成 ${shotId} 并自动质检（约需 1-3 分钟）...`);
+  try {
+    currentProject = await apiFetch(`/api/projects/${currentProject.project_id}/shots/${shotId}/api-generate-video`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ resolution: res, run_vlm_qa: true }),
+    });
+    showToast(`🎬 ${shotId} 生成与自动质检完成！`);
+    renderAll();
+  } catch (e) {
+    showToast("API 生成失败: " + e.message);
+  } finally {
+    setLoading(false);
+  }
 }
 
 async function savePromptEdit(shotId, kind) {
@@ -424,19 +488,22 @@ function renderStep4() {
             <th>素材状态</th>
             <th>运镜还原度</th>
             <th>锚点一致性</th>
-            <th>质检建议</th>
+            <th>质检建议 &amp; VLM 视觉评估</th>
           </tr>
         </thead>
         <tbody>
           ${p.shots.map((s) => {
             const status = s.generated_clip_path
-              ? `<span class="badge badge-pass">已回传 Flow 片段</span>`
-              : `<span class="badge badge-muted">未回传（合成时暂用原片占位）</span>`;
+              ? `<span class="badge badge-pass">已生成/回传</span>`
+              : `<span class="badge badge-muted">未生成（暂用原片占位）</span>`;
             const camScore = s.qa.checked ? `<strong>${s.qa.camera_fidelity_score}</strong> / 100` : "-";
             const ancScore = s.qa.checked ? `<strong>${s.qa.visual_anchor_score}</strong> / 100` : "-";
-            const notes = s.qa.checked
+            let notes = s.qa.checked
               ? (s.qa.issues.length ? s.qa.issues.join("；") : "✅ 各项指标达标，可直接合成")
-              : "等待上传生成视频";
+              : "等待生成或上传视频";
+            if (s.qa.vlm_notes) {
+              notes += `\n【AI视觉核查】${s.qa.vlm_notes}`;
+            }
             return `
               <tr>
                 <td><strong>${s.shot_id}</strong> (${s.duration_sec.toFixed(1)}s)</td>
@@ -444,7 +511,7 @@ function renderStep4() {
                 <td>${status}</td>
                 <td>${camScore}</td>
                 <td>${ancScore}</td>
-                <td style="max-width:340px;font-size:12px;color:#cbd5e1;">${escapeHtml(notes)}</td>
+                <td style="max-width:360px;font-size:12px;color:#cbd5e1;white-space:pre-line;">${escapeHtml(notes)}</td>
               </tr>
             `;
           }).join("")}
@@ -678,5 +745,89 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  // Gemini API Modal & Batch Automation
+  const apiModal = document.getElementById("apiModal");
+  document.getElementById("apiConfigBtn").addEventListener("click", () => apiModal.classList.remove("hidden"));
+  document.getElementById("closeApiModalBtn").addEventListener("click", () => apiModal.classList.add("hidden"));
+  document.getElementById("saveApiConfigBtn").addEventListener("click", async () => {
+    const key = document.getElementById("apiKeyInput").value.trim();
+    if (!key) {
+      showToast("请输入 Gemini API Key");
+      return;
+    }
+    try {
+      await apiFetch("/api/gemini/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_key: key,
+          save_to_local_env: document.getElementById("saveApiEnvCheck").checked,
+        }),
+      });
+      document.getElementById("apiKeyInput").value = "";
+      apiModal.classList.add("hidden");
+      await refreshGeminiStatus();
+      showToast("✅ Gemini API 引擎已启用！");
+    } catch (e) {
+      showToast("保存失败: " + e.message);
+    }
+  });
+
+  document.getElementById("apiEditAllFramesBtn").addEventListener("click", async () => {
+    if (!geminiConfigured) {
+      apiModal.classList.remove("hidden");
+      showToast("请先配置 Gemini API Key");
+      return;
+    }
+    const imageModel = document.getElementById("apiImageModel").value;
+    setLoading(true, `正在调用 ${imageModel} 批量生成全部镜头的改后首帧...`);
+    try {
+      currentProject = await apiFetch(`/api/projects/${currentProject.project_id}/api-edit-all-frames`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ frame_role: "start", image_model: imageModel, image_size: "2K" }),
+      });
+      showToast("✨ 全部镜头首帧锚点生成完成！");
+      renderAll();
+    } catch (e) {
+      showToast("批量改帧失败: " + e.message);
+    } finally {
+      setLoading(false);
+    }
+  });
+
+  document.getElementById("apiRunAllBtn").addEventListener("click", async () => {
+    if (!geminiConfigured) {
+      apiModal.classList.remove("hidden");
+      showToast("请先配置 Gemini API Key");
+      return;
+    }
+    const imageModel = document.getElementById("apiImageModel").value;
+    const resolution = document.getElementById("apiVideoResolution").value;
+    setLoading(true, `正在全自动执行第 2→3→4 步（${imageModel} + Omni 1.2 Flash ${resolution} + 转场合成），请耐心等待...`);
+    try {
+      currentProject = await apiFetch(`/api/projects/${currentProject.project_id}/api-run-all`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          image_model: imageModel,
+          image_size: "2K",
+          resolution,
+          skip_existing_keyframes: true,
+          skip_existing_videos: true,
+          run_vlm_qa: true,
+        }),
+      });
+      showToast("🎉 全自动复刻与成片合成完成！");
+      renderAll();
+      goToStep(4);
+    } catch (e) {
+      showToast("全自动运行中断: " + e.message);
+    } finally {
+      setLoading(false);
+    }
+  });
+
+  refreshGeminiStatus();
   refreshProjects();
 });
