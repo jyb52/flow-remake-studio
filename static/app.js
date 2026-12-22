@@ -747,9 +747,19 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // Gemini API Modal & Batch Automation
   const apiModal = document.getElementById("apiModal");
-  document.getElementById("apiConfigBtn").addEventListener("click", () => apiModal.classList.remove("hidden"));
-  document.getElementById("closeApiModalBtn").addEventListener("click", () => apiModal.classList.add("hidden"));
-  document.getElementById("saveApiConfigBtn").addEventListener("click", async () => {
+  window.openApiModal = () => {
+    if (apiModal) {
+      apiModal.classList.remove("hidden");
+      const inp = document.getElementById("apiKeyInput");
+      if (inp) setTimeout(() => inp.focus(), 50);
+    }
+  };
+  window.closeApiModal = () => {
+    if (apiModal) apiModal.classList.add("hidden");
+  };
+  document.getElementById("apiConfigBtn")?.addEventListener("click", window.openApiModal);
+  document.getElementById("closeApiModalBtn")?.addEventListener("click", window.closeApiModal);
+  document.getElementById("saveApiConfigBtn")?.addEventListener("click", async () => {
     const key = document.getElementById("apiKeyInput").value.trim();
     if (!key) {
       showToast("请输入 Gemini API Key");
@@ -765,7 +775,7 @@ document.addEventListener("DOMContentLoaded", () => {
         }),
       });
       document.getElementById("apiKeyInput").value = "";
-      apiModal.classList.add("hidden");
+      window.closeApiModal();
       await refreshGeminiStatus();
       showToast("✅ Gemini API 引擎已启用！");
     } catch (e) {
