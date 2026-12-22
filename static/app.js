@@ -759,6 +759,26 @@ document.addEventListener("DOMContentLoaded", () => {
   };
   document.getElementById("apiConfigBtn")?.addEventListener("click", window.openApiModal);
   document.getElementById("closeApiModalBtn")?.addEventListener("click", window.closeApiModal);
+  const runGeminiProbe = async () => {
+    const box = document.getElementById("apiProbeStatus");
+    if (box) {
+      box.classList.remove("hidden");
+      box.textContent = "⏳ 正在检测 API Key 与免费/付费层额度...";
+    }
+    try {
+      const info = await apiFetch("/api/gemini/probe");
+      if (box) box.textContent = info.message || "检测完成";
+      showToast(info.message || "检测完成");
+      return info;
+    } catch (e) {
+      if (box) box.textContent = "检测失败: " + e.message;
+      showToast("检测失败: " + e.message);
+      return null;
+    }
+  };
+
+  document.getElementById("probeApiBtn")?.addEventListener("click", runGeminiProbe);
+
   document.getElementById("saveApiConfigBtn")?.addEventListener("click", async () => {
     const key = document.getElementById("apiKeyInput").value.trim();
     if (!key) {
@@ -775,11 +795,34 @@ document.addEventListener("DOMContentLoaded", () => {
         }),
       });
       document.getElementById("apiKeyInput").value = "";
-      window.closeApiModal();
       await refreshGeminiStatus();
-      showToast("✅ Gemini API 引擎已启用！");
+      const probe = await runGeminiProbe();
+      if (probe && probe.tier_hint === "paid_full") {
+        window.closeApiModal();
+      }
     } catch (e) {
       showToast("保存失败: " + e.message);
+    }
+  });
+
+  document.getElementById("apiVlmEnrichBtn")?.addEventListener("click", async () => {
+    if (!geminiConfigured) {
+      window.openApiModal();
+      showToast("请先配置 Gemini API Key（免费层即可使用）");
+      return;
+    }
+    setLoading(true, "正在用 Gemini 3.5 Flash 逐镜看图反推精确动作、景别与手势提示词...");
+    try {
+      const res = await apiFetch(`/api/projects/${currentProject.project_id}/api-vlm-enrich`, {
+        method: "POST",
+      });
+      currentProject = res.project || res;
+      showToast(`🧠 VLM 反推完成！已优化 ${res.enriched_shots ?? currentProject.shots.length} 个镜头的动作提示词`);
+      renderAll();
+    } catch (e) {
+      showToast("VLM 视觉反推失败: " + e.message);
+    } finally {
+      setLoading(false);
     }
   });
 

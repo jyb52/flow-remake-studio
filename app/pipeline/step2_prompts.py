@@ -43,20 +43,22 @@ def build_prompts_for_shot(shot: ShotInfo, assets: ReplacementAssets, total_shot
     # Step 2: Nano Banana 3 / Nano Banana Pro keyframe edit prompt (strictly preserves framing & pose)
     shot.keyframe_prompt_en = (
         f"Edit this exact reference keyframe ({shot.shot_id}_start.png) for a {cat_en}. "
-        f"STRICTLY preserve the exact human pose, body proportion, hand position, head angle, framing, and camera perspective of the original frame. "
-        f"Replace the person with the target model ({assets.model_desc}); "
+        f"STRICTLY preserve ONLY the human pose, body proportion, hand position, head angle, framing scale, and camera perspective of the original frame. "
+        f"DO NOT keep the original person's face, identity, or hair — 100% replace the person with the target model ({assets.model_desc}); "
         f"dress the model in the exact target outfit/product from the garment reference ({assets.garment_desc}) — "
-        f"keep every fabric texture, stitch, silhouette, button, print, and label 100% faithful without altering logos or colors; "
-        f"replace the entire background environment with ({assets.background_desc}) with realistic natural shadows and matching edge lighting. "
+        f"keep every fabric texture, stitch, silhouette, button count, collar lining, print, and label 100% faithful without altering logos or colors; "
+        f"replace the entire background environment with ({assets.background_desc}), adapting the background's optical focal length, perspective scale, "
+        f"and natural depth-of-field bokeh to match the original shot framing (never paste an unscaled wide background behind a close-up), "
+        f"with realistic natural lighting direction, matching smartphone grain, and grounded shadows. "
         f"Photorealistic 4K commercial photography, crisp focus, natural skin texture, zero AI artifacts.{extra_note}"
     )
 
     shot.keyframe_prompt_zh = (
         f"【Google Flow -> Nano Banana 3 / Pro 关键帧改图】\n"
         f"输入参考图：@{shot.shot_id}_start.png + @新模特图 + @服装/商品图 + @新背景图\n"
-        f"指令要点：严格锁定原帧人物姿势、站位、景别与机位透视，将人物替换为「{assets.model_desc}」，"
-        f"换上「{assets.garment_desc}」（版型、面料纹理、领口/纽扣/图案 100% 还原不变形），"
-        f"背景整体替换为「{assets.background_desc}」，真实光影与自然脚底阴影，高质感商业实拍。"
+        f"指令要点：严格锁定原帧人物姿势、站位、景别与机位透视，彻底替换掉原片人脸（禁止保留原博主五官），换为「{assets.model_desc}」；"
+        f"换上「{assets.garment_desc}」（版型、面料纹理、领口/纽扣数量/格纹/图案 100% 还原不变形）；"
+        f"背景替换为「{assets.background_desc}」，并按当前景别（全景/中景/特写）自动匹配背景透视缩放与自然景深虚化，保持原背景真实光影与脚底阴影。"
     )
 
     # Step 3: Google Flow Video Generation Prompt (Omni Flash 1.2 / Veo 3.1 Lite)

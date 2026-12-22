@@ -60,8 +60,10 @@
       <div class="form-group checkbox-stack" style="margin-top:4px;">
         <label><input type="checkbox" id="saveApiEnvCheck" /> 同时保存到本机 <code>.env</code> 文件（已被 .gitignore 忽略，重启不丢失）</label>
       </div>
-      <div class="panel-footer">
-        <button id="saveApiConfigBtn" class="btn btn-accent full-width">保存并启用 Gemini API 引擎</button>
+      <div id="apiProbeStatus" class="tip-box hidden" style="margin-top:6px;margin-bottom:10px;"></div>
+      <div class="panel-footer" style="gap:10px;">
+        <button id="probeApiBtn" class="btn btn-secondary">🔍 检测额度层级</button>
+        <button id="saveApiConfigBtn" class="btn btn-accent full-width">保存并检测 Gemini API 引擎</button>
       </div>
     </div>
   </div>
@@ -233,6 +235,7 @@
         <div class="card-header">
           <h2>2B. 逐镜首帧锚定（Nano Banana 3 / Pro 改首帧）</h2>
           <div class="header-actions">
+            <button id="apiVlmEnrichBtn" class="btn btn-primary btn-sm">🧠 VLM 看图反推分镜动作（免费层可用）</button>
             <button id="apiEditAllFramesBtn" class="btn btn-accent btn-sm">✨ API 一键批量改全部首帧</button>
             <span class="badge badge-muted">锁死姿势构图，提前核对衣服版型</span>
           </div>
@@ -357,6 +360,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=1.1.1"></script>
+  <script src="/static/app.js?v=1.2.0"></script>
 </body>
 </html>

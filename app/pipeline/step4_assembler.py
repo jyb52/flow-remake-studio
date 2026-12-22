@@ -149,85 +149,83 @@ def _apply_transition_pair(
             frames_b[k] = cv2.addWeighted(frames_b[k], 1.0 - p_in, white, p_in, 0.0)
 
     elif t_type == "cross_dissolve":
+        orig_a_tail = [frames_a[a_tail_start + k].copy() for k in range(half_n)]
+        orig_b_head = [frames_b[k].copy() for k in range(half_n)]
         for k in range(half_n):
-            # Symmetrical dissolve centered on cut boundary, zero duration loss
+            # Symmetrical dissolve centered on cut boundary, zero duration loss & no double-blending
             alpha_a = 0.5 * ((k + 1) / float(half_n))
             frames_a[a_tail_start + k] = cv2.addWeighted(
-                frames_a[a_tail_start + k], 1.0 - alpha_a, frames_b[k], alpha_a, 0.0
+                orig_a_tail[k], 1.0 - alpha_a, orig_b_head[k], alpha_a, 0.0
             )
             alpha_b = 0.5 * ((half_n - k) / float(half_n))
             frames_b[k] = cv2.addWeighted(
-                frames_b[k], 1.0 - alpha_b, frames_a[a_tail_start + k], alpha_b, 0.0
+                orig_b_head[k], 1.0 - alpha_b, orig_a_tail[k], alpha_b, 0.0
             )
 
     elif t_type in ("whip_pan_left", "whip_pan_right", "whip_pan_up", "whip_pan_down"):
         axis = "horizontal" if t_type in ("whip_pan_left", "whip_pan_right") else "vertical"
         sign = -1.0 if t_type in ("whip_pan_right", "whip_pan_down") else 1.0
-        max_blur = max(15, int((w if axis == "horizontal" else h) * 0.065))
+        max_blur = max(15, int((w if axis == "horizontal" else h) * 0.075))
+        # Snapshot clean boundary frames before modifying frames_a in place
+        orig_a_last = frames_a[-1].copy()
+        orig_b_first = frames_b[0].copy()
+
+        def _feathered_swipe(src_main: np.ndarray, src_peek: np.ndarray, shift_px: int, blur_k: int, incoming: bool) -> np.ndarray:
+            canvas = np.zeros_like(src_main)
+            if axis == "horizontal":
+                seam = (w - shift_px) if ((sign < 0 and not incoming) or (sign > 0 and incoming)) else shift_px
+                if (sign < 0 and not incoming) or (sign > 0 and incoming):
+                    canvas[:, :w - shift_px] = src_main[:, shift_px:]
+                    if shift_px > 0:
+                        canvas[:, w - shift_px:] = src_peek[:, :shift_px]
+                else:
+                    canvas[:, shift_px:] = src_main[:, :w - shift_px]
+                    if shift_px > 0:
+                        canvas[:, :shift_px] = src_peek[:, w - shift_px:]
+                # Softly feather ±8% across the seam so no hard vertical line appears during swipe
+                feather = max(10, int(w * 0.08))
+                lo_x = max(0, seam - feather)
+                hi_x = min(w, seam + feather)
+                if hi_x > lo_x + 2 and shift_px > 0:
+                    band_w = hi_x - lo_x
+                    alpha = np.linspace(0.0, 1.0, band_w, dtype=np.float32)[None, :, None]
+                    left_sample = canvas[:, max(0, lo_x - 1):max(1, lo_x)].astype(np.float32)
+                    right_sample = canvas[:, min(w - 1, hi_x):min(w, hi_x + 1)].astype(np.float32)
+                    grad = left_sample * (1.0 - alpha) + right_sample * alpha
+                    canvas[:, lo_x:hi_x] = np.clip(0.55 * canvas[:, lo_x:hi_x].astype(np.float32) + 0.45 * grad, 0, 255).astype(np.uint8)
+            else:
+                seam = (h - shift_px) if ((sign < 0 and not incoming) or (sign > 0 and incoming)) else shift_px
+                if (sign < 0 and not incoming) or (sign > 0 and incoming):
+                    canvas[:h - shift_px, :] = src_main[shift_px:, :]
+                    if shift_px > 0:
+                        canvas[h - shift_px:, :] = src_peek[:shift_px, :]
+                else:
+                    canvas[shift_px:, :] = src_main[:h - shift_px, :]
+                    if shift_px > 0:
+                        canvas[:shift_px, :] = src_peek[h - shift_px:, :]
+                feather = max(10, int(h * 0.08))
+                lo_y = max(0, seam - feather)
+                hi_y = min(h, seam + feather)
+                if hi_y > lo_y + 2 and shift_px > 0:
+                    band_h = hi_y - lo_y
+                    alpha = np.linspace(0.0, 1.0, band_h, dtype=np.float32)[:, None, None]
+                    top_sample = canvas[max(0, lo_y - 1):max(1, lo_y), :].astype(np.float32)
+                    bot_sample = canvas[min(h - 1, hi_y):min(h, hi_y + 1), :].astype(np.float32)
+                    grad = top_sample * (1.0 - alpha) + bot_sample * alpha
+                    canvas[lo_y:hi_y, :] = np.clip(0.55 * canvas[lo_y:hi_y, :].astype(np.float32) + 0.45 * grad, 0, 255).astype(np.uint8)
+            return _directional_motion_blur(canvas, blur_k, axis=axis)
 
         for k in range(half_n):
-            # Outgoing tail accelerates into directional whip
             p = ((k + 1) / float(half_n)) ** 1.6
             blur_k = max(5, int(max_blur * p))
-            fa = _directional_motion_blur(frames_a[a_tail_start + k], blur_k, axis=axis)
-            fb_peek = _directional_motion_blur(frames_b[0], blur_k, axis=axis)
-
-            if axis == "horizontal":
-                shift = int(round(w * 0.5 * p))
-                canvas = np.zeros_like(fa)
-                if sign < 0:  # whip right -> images slide left
-                    canvas[:, :w - shift] = fa[:, shift:]
-                    if shift > 0:
-                        canvas[:, w - shift:] = fb_peek[:, :shift]
-                else:  # whip left -> images slide right
-                    canvas[:, shift:] = fa[:, :w - shift]
-                    if shift > 0:
-                        canvas[:, :shift] = fb_peek[:, w - shift:]
-                frames_a[a_tail_start + k] = canvas
-            else:
-                shift = int(round(h * 0.5 * p))
-                canvas = np.zeros_like(fa)
-                if sign < 0:
-                    canvas[:h - shift, :] = fa[shift:, :]
-                    if shift > 0:
-                        canvas[h - shift:, :] = fb_peek[:shift, :]
-                else:
-                    canvas[shift:, :] = fa[:h - shift, :]
-                    if shift > 0:
-                        canvas[:shift, :] = fb_peek[h - shift:, :]
-                frames_a[a_tail_start + k] = canvas
+            shift = int(round((w if axis == "horizontal" else h) * 0.5 * p))
+            frames_a[a_tail_start + k] = _feathered_swipe(frames_a[a_tail_start + k], orig_b_first, shift, blur_k, incoming=False)
 
         for k in range(half_n):
-            # Incoming head decelerates out of directional whip
             p = ((half_n - k) / float(half_n)) ** 1.6
             blur_k = max(5, int(max_blur * p))
-            fb = _directional_motion_blur(frames_b[k], blur_k, axis=axis)
-            fa_peek = _directional_motion_blur(frames_a[-1], blur_k, axis=axis)
-
-            if axis == "horizontal":
-                shift = int(round(w * 0.5 * p))
-                canvas = np.zeros_like(fb)
-                if sign < 0:
-                    canvas[:, shift:] = fb[:, :w - shift]
-                    if shift > 0:
-                        canvas[:, :shift] = fa_peek[:, w - shift:]
-                else:
-                    canvas[:, :w - shift] = fb[:, shift:]
-                    if shift > 0:
-                        canvas[:, w - shift:] = fa_peek[:, :shift]
-                frames_b[k] = canvas
-            else:
-                shift = int(round(h * 0.5 * p))
-                canvas = np.zeros_like(fb)
-                if sign < 0:
-                    canvas[shift:, :] = fb[:h - shift, :]
-                    if shift > 0:
-                        canvas[:shift, :] = fa_peek[h - shift:, :]
-                else:
-                    canvas[:h - shift, :] = fb[shift:, :]
-                    if shift > 0:
-                        canvas[h - shift:, :] = fa_peek[:shift, :]
-                frames_b[k] = canvas
+            shift = int(round((w if axis == "horizontal" else h) * 0.5 * p))
+            frames_b[k] = _feathered_swipe(frames_b[k], orig_a_last, shift, blur_k, incoming=True)
 
     elif t_type in ("zoom_in_burst", "zoom_out_burst"):
         zoom_in = t_type == "zoom_in_burst"

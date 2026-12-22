@@ -108,11 +108,40 @@ def _detect_mime(path: Path) -> str:
     return guess or "application/octet-stream"
 
 
+DEFAULT_VLM_FAST_MODEL = "gemini-3.5-flash"
+
+
+def _is_zero_quota_error(err: object) -> bool:
+    """Detect Free-Tier / limit:0 quota errors that must fail fast instead of retrying for 10 minutes."""
+    msg = str(err or "").lower()
+    return any(
+        tok in msg
+        for tok in (
+            "limit: 0",
+            "free tier",
+            "exceeded your current quota",
+            "check your plan and billing",
+        )
+    )
+
+
+def _format_quota_guidance(task_label: str) -> str:
+    return (
+        f"{task_label}触发免费层配额限制（HTTP 429: Free Tier limit=0）。"
+        f"解决方案：① 前往 https://aistudio.google.com/rate-limit 为该 API Key 绑定结算升级到 Paid Tier；"
+        f"或 ② 直接免费使用本工具的「VLM 视觉反推提示词」+「VLM 质检」+「导出 Google Flow 任务包」去 flow.google.com 生成视频！"
+    )
+
+
 def _make_client(api_key: Optional[str] = None, api_version: Optional[str] = None, timeout_ms: int = 300_000) -> genai.Client:
     key = get_api_key(api_key)
     if not key:
         raise RuntimeError("未配置 GEMINI_API_KEY。请在右上角「API 设置」或环境变量中配置 Gemini API 密钥。")
-    http_opts: dict = {"timeout": timeout_ms}
+    http_opts: dict = {
+        "timeout": timeout_ms,
+        # Disable SDK silent 10-minute backoff loops on 429 limit:0; retries are managed explicitly below.
+        "retry_options": types.HttpRetryOptions(attempts=1),
+    }
     if api_version:
         http_opts["api_version"] = api_version
     return genai.Client(api_key=key, http_options=types.HttpOptions(**http_opts))
@@ -156,6 +185,201 @@ def _upload_and_wait(client: genai.Client, local_path: Path, strip_audio: bool =
     finally:
         if temp_stripped and temp_stripped.exists():
             temp_stripped.unlink(missing_ok=True)
+
+
+def _call_interaction_with_retry(
+    client: genai.Client,
+    kwargs: dict,
+    fallback_models: Optional[List[str]] = None,
+    max_retries: int = 2,
+    task_label: str = "Gemini API 调用",
+):
+    """Call `client.interactions.create` with fast-fail on limit:0 quota errors and retry on transient 503."""
+    models_to_try = [kwargs["model"]] + [m for m in (fallback_models or []) if m != kwargs["model"]]
+    last_err: Optional[Exception] = None
+
+    for model_name in models_to_try:
+        call_kwargs = dict(kwargs)
+        call_kwargs["model"] = model_name
+        # Strip Nano Banana 3-only v1beta fields if falling back to 2.1
+        if model_name != "gemini-nano-banana-3":
+            gen_cfg = call_kwargs.get("generation_config")
+            if isinstance(gen_cfg, dict) and "thinking_level" in gen_cfg:
+                call_kwargs.pop("generation_config", None)
+            rf = call_kwargs.get("response_format")
+            if isinstance(rf, dict) and "mime_type" in rf:
+                rf = dict(rf)
+                rf.pop("mime_type", None)
+                call_kwargs["response_format"] = rf
+
+        for attempt in range(max_retries):
+            try:
+                return client.interactions.create(**call_kwargs)
+            except Exception as e:
+                last_err = e
+                if _is_zero_quota_error(e):
+                    # Never waste minutes retrying a hard limit:0 quota wall; try fallback model only if different
+                    break
+                msg = str(e).lower()
+                is_transient = any(tok in msg for tok in ("503", "service_unavailable", "high demand", "overloaded", "timeout"))
+                if is_transient and attempt < max_retries - 1:
+                    time.sleep(2.0 * (attempt + 1))
+                    continue
+                if is_transient:
+                    break  # try next fallback model
+                raise
+
+    if last_err and _is_zero_quota_error(last_err):
+        raise RuntimeError(_format_quota_guidance(task_label))
+    raise last_err if last_err else RuntimeError(f"{task_label}失败")
+
+
+def probe_gemini_capabilities(api_key: Optional[str] = None) -> dict:
+    """Fast (~1-3s) probe of API key validity and Free-Tier vs Paid-Tier media capabilities."""
+    key = get_api_key(api_key)
+    if not key:
+        return {
+            "configured": False,
+            "key_valid": False,
+            "vlm_ready": False,
+            "media_gen_ready": False,
+            "tier_hint": "unconfigured",
+            "message": "尚未配置 Gemini API Key",
+        }
+
+    vlm_ready = False
+    media_gen_ready = False
+    vlm_err = ""
+    media_err = ""
+
+    # 1. Check lightweight VLM/text capability (works on Free Tier)
+    try:
+        c_vlm = _make_client(api_key=key, timeout_ms=20_000)
+        res = c_vlm.interactions.create(
+            model="gemini-3.5-flash-lite",
+            input="OK",
+        )
+        vlm_ready = bool(getattr(res, "output_text", None) is not None)
+    except Exception as e:
+        vlm_err = sanitize_error(e)
+
+    # 2. Check Paid-Tier media quota quickly (0.2s fast-fail if limit:0 Free Tier)
+    try:
+        import httpx
+
+        r = httpx.post(
+            "https://generativelanguage.googleapis.com/v1beta/interactions",
+            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+            json={
+                "model": DEFAULT_IMAGE_MODEL,
+                "input": [{"type": "text", "text": "a white dot"}],
+                "response_modalities": ["image"],
+                "response_format": {"type": "image", "aspect_ratio": "1:1", "image_size": "1K", "mime_type": "image/png"},
+            },
+            timeout=15.0,
+        )
+        if r.status_code == 200:
+            media_gen_ready = True
+        elif r.status_code == 429 and _is_zero_quota_error(r.text):
+            media_gen_ready = False
+            media_err = "Free Tier (limit: 0)"
+        else:
+            media_err = sanitize_error(f"HTTP {r.status_code}: {r.text[:160]}")
+    except Exception as e:
+        media_err = sanitize_error(e)
+
+    if vlm_ready and media_gen_ready:
+        tier_hint = "paid_full"
+        msg = "✅ 已解锁全功能（VLM 智能拆镜/质检 + Nano Banana 3 改帧 + Omni 1.2 Flash 视频生成）"
+    elif vlm_ready:
+        tier_hint = "free_vlm_only"
+        msg = "⚡ 免费层已连接：VLM 视觉反推分镜动作 + VLM 穿搭质检可用；图片/视频 API 为 Free Tier (limit:0)，可免费导出任务包去 flow.google.com 生成，或在 AI Studio 升级 Paid Tier"
+    else:
+        tier_hint = "invalid"
+        msg = f"❌ API Key 验证失败：{vlm_err or media_err}"
+
+    return {
+        "configured": True,
+        "key_valid": vlm_ready or media_gen_ready,
+        "vlm_ready": vlm_ready,
+        "media_gen_ready": media_gen_ready,
+        "tier_hint": tier_hint,
+        "message": msg,
+    }
+
+
+def enrich_shot_prompts_with_vlm(
+    project: ProjectData,
+    project_dir: Path,
+    api_key: Optional[str] = None,
+) -> int:
+    """
+    Use `gemini-3.5-flash` (works on Free Tier!) to visually inspect each shot's start/mid/end frames
+    and inject exact framing, pose, hand gesture, and camera choreography into Step 2 & Step 3 prompts.
+    Returns number of enriched shots.
+    """
+    from .step2_prompts import build_prompts_for_shot
+
+    client = _make_client(api_key=api_key, timeout_ms=45_000)
+    enriched = 0
+    total = len(project.shots)
+
+    for shot in project.shots:
+        parts: List[dict] = []
+        for attr in ("start_frame_path", "mid_frame_path", "end_frame_path"):
+            rel = getattr(shot, attr, None)
+            if rel and (project_dir / rel).exists():
+                img = cv2.imread(str(project_dir / rel))
+                if img is not None:
+                    h, w = img.shape[:2]
+                    scale = min(1.0, 512.0 / max(h, w))
+                    if scale < 1.0:
+                        img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+                    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                    if ok:
+                        parts.append({"type": "image", "data": base64.b64encode(buf.tobytes()).decode("utf-8"), "mime_type": "image/jpeg"})
+        if not parts:
+            continue
+
+        parts.append({
+            "type": "text",
+            "text": (
+                f"You are a commercial fashion video director analyzing Shot {shot.index}/{total} ({shot.duration_sec:.1f}s). "
+                f"Optical flow classified the camera as '{shot.camera.motion_type}' ({shot.camera.motion_prompt_en}). "
+                "The images above are the shot's START, MIDDLE, and END frames in chronological order.\n"
+                "Return strictly a JSON object with 2 keys (no markdown fences):\n"
+                "1. \"note_zh\": 1 concise Chinese sentence describing ONLY framing (全景/中景/特写), body pose, hand gestures, and motion progression (DO NOT mention original clothing or original background).\n"
+                "2. \"choreography_en\": 1-2 crisp English sentences describing exact camera framing, body posture from start to end, limb/hand gestures, head turn, and walking/spinning direction (do NOT describe the old clothes or old background — only pose, framing, and motion choreography)."
+            ),
+        })
+
+        try:
+            res = _call_interaction_with_retry(
+                client,
+                {"model": DEFAULT_VLM_FAST_MODEL, "input": parts},
+                fallback_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+                max_retries=2,
+                task_label="VLM 分镜动作反推",
+            )
+            raw = (getattr(res, "output_text", None) or "").strip()
+            raw_clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL).strip()
+            import json as _json
+
+            parsed = _json.loads(raw_clean)
+            note_zh = str(parsed.get("note_zh") or "").strip()
+            choreo_en = str(parsed.get("choreography_en") or "").strip()
+            if note_zh:
+                shot.shot_note_zh = note_zh[:220]
+            build_prompts_for_shot(shot, project.assets, total)
+            if choreo_en:
+                shot.keyframe_prompt_en = f"{shot.keyframe_prompt_en} Exact opening framing & pose: {choreo_en}"
+                shot.flow_prompt_en = f"{shot.flow_prompt_en} Exact shot choreography: {choreo_en}"
+            enriched += 1
+        except Exception:
+            # Non-fatal per shot: keep deterministic optical-flow prompt
+            continue
+
+    return enriched
 
 
 # ─────────────────────────── Step 2: Nano Banana Keyframe Anchor Edit ───────────────────────────
@@ -208,13 +432,25 @@ def generate_edited_keyframe_via_api(
     _add_image(project.assets.product_detail_path, "Target garment/product fabric & logo close-up detail")
     _add_image(project.assets.background_image_path, f"Target background environment ({project.assets.background_desc})")
 
+    # Cross-shot visual consistency lock: for Shot 2+, include Shot 1's edited anchor if available
+    prev_anchor = next(
+        (s.edited_start_frame_path for s in project.shots if s.index < shot.index and s.edited_start_frame_path),
+        None,
+    )
+    if prev_anchor and prev_anchor != src_frame_rel:
+        _add_image(
+            prev_anchor,
+            "Previously edited keyframe from Shot 1 (MATCH exact lighting temperature, skin tone, coat color shade, and iPhone photo look for cross-shot continuity)",
+        )
+
     binding_text = "\n".join(role_descriptions)
     prompt = (
         f"Reference image roles:\n{binding_text}\n\n"
         f"Task: {shot.keyframe_prompt_en}\n"
-        f"CRITICAL RULES: Keep the EXACT pixel composition, human silhouette location, limb pose, and camera lens angle "
-        f"from Image 1. Replace the person, clothing/product, and entire background using the provided reference images. "
-        f"Match natural directional lighting and soft ground shadows so the result looks like a real commercial photograph."
+        f"CRITICAL RULES:\n"
+        f"1. Keep ONLY the exact pose, body scale, hand/finger position, head orientation, framing scale, and camera angle from Image 1.\n"
+        f"2. DO NOT retain the original person's face, facial features, or hairstyle from Image 1 — 100% replace the face, hair, and identity using the Target Model reference; dress them in the EXACT garment/product from the garment reference (do NOT change button count, collar shape, belt buckle, plaid lining, fabric color, or logos).\n"
+        f"3. Replace the entire background using the background reference image, adapting its focal-length zoom scale and natural depth-of-field bokeh to match Image 1's shot framing (zoom in & softly blur background for medium/close-up shots — NEVER paste an unscaled wide background behind a close-up). Match the background's EXACT natural lighting direction, color temperature, slight smartphone grain, and realistic cast shadows so there is zero cut-out look."
     )
     input_parts.append({"type": "text", "text": prompt})
 
@@ -236,7 +472,13 @@ def generate_edited_keyframe_via_api(
         kwargs["generation_config"] = {"thinking_level": "medium"}
 
     try:
-        interaction = client.interactions.create(**kwargs)
+        interaction = _call_interaction_with_retry(
+            client,
+            kwargs,
+            fallback_models=["gemini-nano-banana-2.1"],
+            max_retries=2,
+            task_label="Nano Banana 改帧",
+        )
     except Exception as e:
         raise RuntimeError(f"Nano Banana 改帧失败: {sanitize_error(e)}")
 
@@ -268,7 +510,8 @@ def generate_shot_video_via_api(
     Supported modes:
       - `omni_v2v`: Uploads the original shot video (audio stripped) + up to 6 reference images
         (edited start frame, garment, model, background) and performs guided Video Editing to preserve
-        1:1 camera movement & body timing!
+        1:1 camera movement & body timing! Automatically falls back to `frames_to_video` if a region
+        blocks uploaded video editing and an edited start frame exists.
       - `frames_to_video`: Uploads edited start frame (+ optional edited end frame, capped at 10s).
       - `ingredients`: Reference-to-video using uploaded asset images + optional short reference video.
     """
@@ -279,99 +522,114 @@ def generate_shot_video_via_api(
     timeout_ms = 900_000 if resolution == "4k" else 600_000
     client = _make_client(api_key=api_key, timeout_ms=timeout_ms)
 
-    input_parts: List[dict] = []
-    img_roles: List[str] = []
-
-    def _upload_img(rel_path: Optional[str], label: str) -> None:
-        if not rel_path or len(img_roles) >= 6:
-            return
-        abs_p = project_dir / rel_path
-        if not abs_p.exists():
-            return
-        uri, mime = _upload_and_wait(client, abs_p, strip_audio=False)
-        input_parts.append({"type": "image", "uri": uri, "mime_type": mime})
-        img_roles.append(f"Reference image {len(img_roles) + 1}: {label}")
-
     dur_sec = int(max(3, min(15, round(shot.recommended_flow_duration or shot.duration_sec))))
     has_orig_clip = bool(shot.clip_path and (project_dir / shot.clip_path).exists())
     has_edited_start = bool(shot.edited_start_frame_path and (project_dir / shot.edited_start_frame_path).exists())
     has_edited_end = bool(shot.edited_end_frame_path and (project_dir / shot.edited_end_frame_path).exists())
 
-    if mode == "frames_to_video" and has_edited_start:
-        # First frame (and optional last frame) interpolation
-        _upload_img(shot.edited_start_frame_path, "exact starting frame")
-        if has_edited_end:
-            _upload_img(shot.edited_end_frame_path, "exact final frame")
-            dur_sec = min(10, dur_sec)  # Omni 1.2 Flash two-frame cap = 10s
-        _upload_img(project.assets.garment_front_path, "garment front detail reference")
-        _upload_img(project.assets.garment_back_path, "garment back detail reference")
+    def _run_mode(active_mode: str):
+        input_parts: List[dict] = []
+        img_roles: List[str] = []
+        active_dur = dur_sec
 
-        if has_edited_end:
-            frame_bind = "Use the first image as the starting frame and the second image as the final frame."
-        else:
-            frame_bind = "Use the first image as the starting frame."
-        prompt_text = (
-            f"{frame_bind} Single continuous unbroken shot, no scene cuts. "
-            f"Camera movement: {shot.camera.motion_prompt_en}. "
-            f"{shot.flow_prompt_en} No dialogue, no background music."
-        )
-    elif mode == "omni_v2v" and has_orig_clip:
-        # Video editing with up to 6 reference images (strictly locks original motion & camera trajectory!)
-        _upload_img(shot.edited_start_frame_path, "target edited look (new model, outfit, and background matching frame 1)")
-        _upload_img(project.assets.model_image_path, "target model face & identity")
-        _upload_img(project.assets.garment_front_path, "target garment front view")
-        _upload_img(project.assets.garment_back_path, "target garment back view")
-        _upload_img(project.assets.background_image_path, "target background setting")
+        def _upload_img(rel_path: Optional[str], label: str) -> None:
+            if not rel_path or len(img_roles) >= 6:
+                return
+            abs_p = project_dir / rel_path
+            if not abs_p.exists():
+                return
+            uri, mime = _upload_and_wait(client, abs_p, strip_audio=False)
+            input_parts.append({"type": "image", "uri": uri, "mime_type": mime})
+            img_roles.append(f"Reference image {len(img_roles) + 1}: {label}")
 
-        vid_uri, vid_mime = _upload_and_wait(client, project_dir / shot.clip_path, strip_audio=True)
-        input_parts.append({"type": "video", "uri": vid_uri, "mime_type": vid_mime})
+        if active_mode == "frames_to_video" and has_edited_start:
+            _upload_img(shot.edited_start_frame_path, "exact starting frame")
+            if has_edited_end:
+                _upload_img(shot.edited_end_frame_path, "exact final frame")
+                active_dur = min(10, active_dur)  # Omni 1.2 Flash two-frame cap = 10s
+            _upload_img(project.assets.garment_front_path, "garment front detail reference")
+            _upload_img(project.assets.garment_back_path, "garment back detail reference")
 
-        roles_str = " ".join(img_roles)
-        prompt_text = (
-            f"Edit this uploaded video in a single unbroken continuous shot with no added cuts. "
-            f"Keep the EXACT original camera movement ({shot.camera.motion_prompt_en}), body motion timing, framing, and pacing. "
-            f"Replace the person, outfit/product, and background environment to match the uploaded reference images ({roles_str}). "
-            f"Preserve every detail of the garment ({project.assets.garment_desc}) consistently on every frame with natural cloth physics and realistic lighting. "
-            f"No dialogue, no background music."
-        )
-    else:
-        # Ingredients / R2V mode (image refs + optional reference video)
-        _upload_img(shot.edited_start_frame_path, "anchor visual look")
-        _upload_img(project.assets.model_image_path, "target model")
-        _upload_img(project.assets.garment_front_path, "target garment front")
-        _upload_img(project.assets.garment_back_path, "target garment back")
-        _upload_img(project.assets.background_image_path, "target background")
-        if has_orig_clip:
+            if has_edited_end:
+                frame_bind = "Use the first image as the starting frame and the second image as the final frame."
+            else:
+                frame_bind = "Use the first image as the starting frame."
+            prompt_text = (
+                f"{frame_bind} Single continuous unbroken shot, no scene cuts. "
+                f"Camera movement: {shot.camera.motion_prompt_en}. "
+                f"{shot.flow_prompt_en} No dialogue, no background music."
+            )
+        elif active_mode == "omni_v2v" and has_orig_clip:
+            _upload_img(shot.edited_start_frame_path, "target edited look (new model, outfit, and background matching frame 1)")
+            _upload_img(project.assets.model_image_path, "target model face & identity")
+            _upload_img(project.assets.garment_front_path, "target garment front view")
+            _upload_img(project.assets.garment_back_path, "target garment back view")
+            _upload_img(project.assets.background_image_path, "target background setting")
+
             vid_uri, vid_mime = _upload_and_wait(client, project_dir / shot.clip_path, strip_audio=True)
             input_parts.append({"type": "video", "uri": vid_uri, "mime_type": vid_mime})
 
-        roles_str = " ".join(img_roles)
-        prompt_text = (
-            f"Single continuous unbroken shot, no scene cuts. Use the reference video strictly for camera movement "
-            f"({shot.camera.motion_prompt_en}) and body choreography, while rendering the character, outfit, and setting "
-            f"from the reference images ({roles_str}). {shot.flow_prompt_en} No dialogue, no background music."
+            roles_str = " ".join(img_roles)
+            prompt_text = (
+                f"Edit this uploaded video in a single unbroken continuous shot with no added cuts. "
+                f"Keep the EXACT original camera movement ({shot.camera.motion_prompt_en}), body motion timing, framing, and pacing. "
+                f"Replace the person, outfit/product, and background environment to match the uploaded reference images ({roles_str}). "
+                f"Preserve every detail of the garment ({project.assets.garment_desc}) consistently on every frame with natural cloth physics and realistic lighting. "
+                f"No dialogue, no background music."
+            )
+        else:
+            _upload_img(shot.edited_start_frame_path, "anchor visual look")
+            _upload_img(project.assets.model_image_path, "target model")
+            _upload_img(project.assets.garment_front_path, "target garment front")
+            _upload_img(project.assets.garment_back_path, "target garment back")
+            _upload_img(project.assets.background_image_path, "target background")
+            if has_orig_clip:
+                vid_uri, vid_mime = _upload_and_wait(client, project_dir / shot.clip_path, strip_audio=True)
+                input_parts.append({"type": "video", "uri": vid_uri, "mime_type": vid_mime})
+
+            roles_str = " ".join(img_roles)
+            prompt_text = (
+                f"Single continuous unbroken shot, no scene cuts. Use the reference video strictly for camera movement "
+                f"({shot.camera.motion_prompt_en}) and body choreography, while rendering the character, outfit, and setting "
+                f"from the reference images ({roles_str}). {shot.flow_prompt_en} No dialogue, no background music."
+            )
+
+        input_parts.append({"type": "text", "text": prompt_text})
+
+        video_fmt = {
+            "type": "video",
+            "delivery": "uri",
+            "aspect_ratio": project.assets.aspect_ratio if project.assets.aspect_ratio in ("9:16", "16:9") else "9:16",
+            "duration": f"{active_dur}s",
+            "resolution": resolution,
+        }
+
+        return _call_interaction_with_retry(
+            client,
+            {
+                "model": video_model,
+                "input": input_parts,
+                "response_format": video_fmt,
+            },
+            fallback_models=None,
+            max_retries=2,
+            task_label="Gemini Omni 1.2 Flash 视频生成",
         )
-
-    input_parts.append({"type": "text", "text": prompt_text})
-
-    video_fmt = {
-        "type": "video",
-        "delivery": "uri",
-        "aspect_ratio": project.assets.aspect_ratio if project.assets.aspect_ratio in ("9:16", "16:9") else "9:16",
-        "duration": f"{dur_sec}s",
-        "resolution": resolution,
-    }
 
     try:
-        interaction = client.interactions.create(
-            model=video_model,
-            input=input_parts,
-            response_format=video_fmt,
-        )
+        interaction = _run_mode(mode)
     except Exception as e:
         raise RuntimeError(f"Gemini Omni 1.2 Flash 视频生成失败: {sanitize_error(e)}")
 
     out_vid = getattr(interaction, "output_video", None)
+    # Regional restriction resilience: if omni_v2v returns empty output_video, auto-fallback to frames_to_video
+    if (not out_vid or not getattr(out_vid, "uri", None)) and mode == "omni_v2v" and has_edited_start:
+        try:
+            interaction = _run_mode("frames_to_video")
+            out_vid = getattr(interaction, "output_video", None)
+        except Exception as e:
+            raise RuntimeError(f"Omni V2V 空输出后自动切换 Frames 模式仍失败: {sanitize_error(e)}")
+
     if not out_vid or not getattr(out_vid, "uri", None):
         raise RuntimeError(
             "Omni 1.2 Flash 返回了空视频输出（可能是所处地区限制视频编辑上传，或触发内容安全过滤；可切换为 Frames 首尾帧模式重试）。"
@@ -393,7 +651,7 @@ def run_gemini_vlm_qa(
     project_dir: Path,
     api_key: Optional[str] = None,
 ) -> Optional[str]:
-    """Use `gemini-4-hydrogen` to inspect garment, face, and background fidelity on generated frames."""
+    """Use `gemini-3.5-flash` (Free & Paid Tier) to inspect start/mid/end garment, face, and background fidelity."""
     key = get_api_key(api_key)
     if not key or not shot.generated_clip_path:
         return None
@@ -404,18 +662,22 @@ def run_gemini_vlm_qa(
     cap = cv2.VideoCapture(str(gen_abs))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1)
     sample_b64s: List[str] = []
-    for idx in sorted({0, max(0, total // 2)}):
+    for idx in sorted({0, max(0, total // 2), max(0, total - 2)}):
         cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
         ok, fr = cap.read()
         if ok and fr is not None:
-            ok2, buf = cv2.imencode(".jpg", fr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            h, w = fr.shape[:2]
+            scale = min(1.0, 512.0 / max(h, w))
+            if scale < 1.0:
+                fr = cv2.resize(fr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+            ok2, buf = cv2.imencode(".jpg", fr, [int(cv2.IMWRITE_JPEG_QUALITY), 84])
             if ok2:
                 sample_b64s.append(base64.b64encode(buf.tobytes()).decode("utf-8"))
     cap.release()
     if not sample_b64s:
         return None
 
-    client = _make_client(api_key=key, timeout_ms=60_000)
+    client = _make_client(api_key=key, timeout_ms=45_000)
     parts: List[dict] = []
     if project.assets.garment_front_path and (project_dir / project.assets.garment_front_path).exists():
         p = project_dir / project.assets.garment_front_path
@@ -429,13 +691,20 @@ def run_gemini_vlm_qa(
     parts.append({
         "type": "text",
         "text": (
-            "你是电商穿搭AI视频质检专家。前面是目标商品/锚点参考图，后面两张是生成视频的首帧与中帧。"
-            "请用 2 句简短中文直接指出：1) 衣服版型、颜色、细节与人物脸部是否一致无变形；2) 如有穿帮给出具体修改建议。"
+            "你是电商穿搭AI视频质检专家。前面是目标商品/锚点参考图，后面是生成视频的首帧、中帧、尾帧。"
+            "请用 2 句简短中文直接指出：1) 衣服版型/纽扣/颜色/格纹领与人物脸部是否全程一致、背景光影是否自然融合无抠图感；"
+            "2) 如有穿帮或闪烁给出具体可执行的修改建议。"
         ),
     })
 
     try:
-        res = client.interactions.create(model=DEFAULT_QA_VLM_MODEL, input=parts)
-        return (res.output_text or "").strip()[:300]
+        res = _call_interaction_with_retry(
+            client,
+            {"model": DEFAULT_VLM_FAST_MODEL, "input": parts},
+            fallback_models=["gemini-3.5-flash-lite", DEFAULT_QA_VLM_MODEL, "gemini-3.1-flash-lite"],
+            max_retries=2,
+            task_label="VLM 视觉质检",
+        )
+        return (res.output_text or "").strip()[:320]
     except Exception as e:
         return f"VLM 质检跳过: {sanitize_error(e)}"

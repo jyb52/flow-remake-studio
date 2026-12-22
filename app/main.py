@@ -21,9 +21,11 @@ from .models import (
 from .pipeline.gemini_engine import (
     DEFAULT_IMAGE_MODEL,
     DEFAULT_VIDEO_MODEL,
+    enrich_shot_prompts_with_vlm,
     generate_edited_keyframe_via_api,
     generate_shot_video_via_api,
     get_api_key,
+    probe_gemini_capabilities,
     run_gemini_vlm_qa,
     sanitize_error,
     set_runtime_api_key,
@@ -145,6 +147,11 @@ def api_gemini_config(req: GeminiConfigRequest):
         except OSError:
             pass
     return api_gemini_status()
+
+
+@app.get("/api/gemini/probe")
+def api_gemini_probe():
+    return probe_gemini_capabilities()
 
 
 # ─────────────────────────── Projects CRUD ───────────────────────────
@@ -370,6 +377,20 @@ def api_gemini_edit_all_frames(project_id: str, req: ApiEditFrameRequest):
         save_project(proj)
         raise HTTPException(status_code=502, detail=sanitize_error(e))
     return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/api-vlm-enrich")
+def api_vlm_enrich_prompts(project_id: str):
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    if not proj.shots:
+        raise HTTPException(status_code=400, detail="请先完成第 1 步拆镜")
+    try:
+        enriched = enrich_shot_prompts_with_vlm(proj, pdir)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=sanitize_error(e))
+    save_project(proj)
+    return {"enriched_shots": enriched, "project": proj.model_dump()}
 
 
 # ─────────────────────────── Step 3: Shot Settings, Flow Task Pack & Generation ───────────────────────────

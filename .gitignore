@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 workspace_projects/
 tests/_tmp/
+tests/_tmp_api/
+tests/real_eval/
 .DS_Store
 .env
 .env.*

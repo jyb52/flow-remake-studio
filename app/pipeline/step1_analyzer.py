@@ -210,11 +210,20 @@ def _compute_frame_features(video_path: Path, target_width: int = 224):
         else:
             flow_zoom[i] = 0.0
 
+    # Multi-frame cross-boundary histogram distance to catch whip-pan / zoom-burst / dissolve transitions
+    # where single-frame hist_diffs are smeared across 4-10 motion-blurred frames
+    span = max(3, int(round(fps * 0.20)))
+    span_hist_diffs = np.zeros(n, dtype=np.float32)
+    for i in range(span, n - span):
+        corr_span = cv2.compareHist(histograms[i - span], histograms[i + span], cv2.HISTCMP_CORREL)
+        span_hist_diffs[i] = float(max(0.0, 1.0 - corr_span))
+
     return {
         "fps": fps,
         "frame_count": n,
         "mean_luma": np.array(mean_luma, dtype=np.float32),
         "hist_diffs": hist_diffs,
+        "span_hist_diffs": span_hist_diffs,
         "pix_diffs": pix_diffs,
         "flow_dx": flow_dx,
         "flow_dy": flow_dy,
@@ -229,7 +238,7 @@ def detect_cut_frames(
     min_shot_sec: float = 0.8,
     manual_cut_times: Optional[List[float]] = None,
 ) -> List[int]:
-    """Return sorted interior cut frame indices (excluding 0 and N)."""
+    """Return sorted interior cut frame indices (excluding 0 and N), catching hard cuts AND multi-frame transitions."""
     n = feats["frame_count"]
     fps = feats["fps"]
     min_gap = max(4, int(round(min_shot_sec * fps)))
@@ -243,10 +252,12 @@ def detect_cut_frames(
         return cuts
 
     hist_d = feats["hist_diffs"]
+    span_hist_d = feats.get("span_hist_diffs", np.zeros(n, dtype=np.float32))
     pix_d = feats["pix_diffs"]
     luma = feats["mean_luma"]
+    flow_mag = feats["flow_mag"]
 
-    # Combined visual discontinuity score
+    # Combined single-frame visual discontinuity score (sharp hard cuts)
     combined = 0.65 * hist_d + 0.35 * np.clip(pix_d * 2.5, 0.0, 1.0)
 
     # Higher sensitivity => lower threshold
@@ -255,6 +266,7 @@ def detect_cut_frames(
 
     # Adaptive local baseline to avoid false cuts on steady fast camera motion
     win = max(5, int(round(fps * 0.4)))
+    span = max(3, int(round(fps * 0.20)))
     candidate_cuts: List[Tuple[int, float]] = []
 
     for i in range(min_gap, n - min_gap):
@@ -263,12 +275,26 @@ def detect_cut_frames(
         local_med = float(np.median(combined[lo:hi]))
         score = float(combined[i])
 
-        # Also catch fade-to-black / occlusion-black valley centers
+        # 1. Catch fade-to-black / occlusion-black valley centers
         is_black_valley = (
             luma[i] < 24.0
             and luma[i] <= float(np.min(luma[max(0, i - 3):min(n, i + 4)]))
             and (float(np.max(luma[max(0, i - win):i])) > 48.0)
             and (float(np.max(luma[i + 1:min(n, i + win + 1)])) > 48.0)
+        )
+
+        # 2. Catch multi-frame whip-pan / zoom-burst / dissolve transitions
+        span_score = float(span_hist_d[i])
+        span_win_lo = max(span, i - win * 2)
+        span_win_hi = min(n - span, i + win * 2 + 1)
+        span_local_med = float(np.median(span_hist_d[span_win_lo:span_win_hi])) if span_win_hi > span_win_lo else 0.0
+        local_flow_peak = float(np.max(flow_mag[max(1, i - 2):min(n, i + 3)]))
+        local_flow_med = float(np.median(flow_mag[lo:hi]))
+        is_multiframe_transition = (
+            span_score >= max(0.28, base_thresh - 0.04)
+            and span_score >= span_local_med * 2.2 + 0.10
+            and span_score >= float(np.max(span_hist_d[max(span, i - span):min(n - span, i + span + 1)]))
+            and (local_flow_peak >= max(2.2, local_flow_med * 1.8) or span_score >= 0.45)
         )
 
         if is_black_valley:
@@ -277,6 +303,8 @@ def detect_cut_frames(
             # Local maximum check within ±3 frames
             if score >= float(np.max(combined[max(1, i - 3):min(n, i + 4)])):
                 candidate_cuts.append((i, score))
+        elif is_multiframe_transition:
+            candidate_cuts.append((i, span_score * 0.65))
 
     # Greedy NMS by score enforcing min_gap
     selected: List[int] = []
@@ -289,9 +317,11 @@ def detect_cut_frames(
 
 
 def analyze_shot_camera(feats: dict, start_idx: int, end_idx: int) -> CameraMetrics:
-    # Trim 2 frames on both ends to exclude transition boundary distortion
-    lo = min(end_idx - 1, start_idx + 2)
-    hi = max(lo + 1, end_idx - 2)
+    # Trim transition boundary frames (~0.2s on both ends) so whip-pan/dissolve tails don't distort interior camera motion
+    fps = feats.get("fps", 24.0)
+    pad = min(max(2, int(round(fps * 0.20))), max(1, (end_idx - start_idx) // 5))
+    lo = min(end_idx - 1, start_idx + pad)
+    hi = max(lo + 1, end_idx - pad)
 
     dx = feats["flow_dx"][lo:hi]
     dy = feats["flow_dy"][lo:hi]
