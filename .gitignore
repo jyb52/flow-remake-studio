@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+*.pyc
+workspace_projects/
+tests/_tmp/
+.DS_Store

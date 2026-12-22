@@ -1,0 +1,347 @@
+from __future__ import annotations
+
+import shutil
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+
+from .models import (
+    AnalyzeRequest,
+    ProjectData,
+    RenderSettings,
+    TransitionInfo,
+    UpdateAssetsRequest,
+    UpdateShotRequest,
+)
+from .pipeline.step1_analyzer import TRANSITION_LABELS, analyze_video_step1
+from .pipeline.step2_prompts import export_flow_task_pack, generate_all_prompts
+from .pipeline.step4_assembler import assemble_final_video
+from .pipeline.step4_qa import evaluate_shot_qa
+from .storage import (
+    BASE_DIR,
+    create_project,
+    delete_project,
+    get_project_dir,
+    list_projects,
+    load_project,
+    resolve_project_file,
+    save_project,
+)
+
+app = FastAPI(
+    title="Flow Remake Studio — Google Flow 1:1 真人穿搭/带货视频复刻工作台",
+    version="1.0.0",
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+STATIC_DIR = BASE_DIR / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+def _save_upload(upload: UploadFile, dest: Path) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with dest.open("wb") as f:
+        shutil.copyfileobj(upload.file, f)
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    idx = STATIC_DIR / "index.html"
+    if not idx.exists():
+        return HTMLResponse("<h1>Flow Remake Studio</h1><p>UI not found.</p>")
+    return HTMLResponse(idx.read_text(encoding="utf-8"))
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok", "service": "Flow Remake Studio", "ffmpeg": shutil.which("ffmpeg") is not None}
+
+
+# ─────────────────────────── Projects CRUD ───────────────────────────
+
+@app.get("/api/projects")
+def api_list_projects():
+    return [p.model_dump() for p in list_projects()]
+
+
+@app.post("/api/projects")
+def api_create_project(name: str = Form("穿搭带货复刻项目")):
+    proj = create_project(name=name.strip() or "穿搭带货复刻项目")
+    return proj.model_dump()
+
+
+@app.get("/api/projects/{project_id}")
+def api_get_project(project_id: str):
+    try:
+        return load_project(project_id).model_dump()
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="项目不存在")
+
+
+@app.delete("/api/projects/{project_id}")
+def api_delete_project(project_id: str):
+    delete_project(project_id)
+    return {"deleted": project_id}
+
+
+@app.get("/api/projects/{project_id}/files/{rel_path:path}")
+def api_get_project_file(project_id: str, rel_path: str):
+    try:
+        target = resolve_project_file(project_id, rel_path)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="非法文件路径")
+    if not target or not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="文件不存在")
+    return FileResponse(str(target))
+
+
+# ─────────────────────────── Step 1: Upload & Analyze ───────────────────────────
+
+@app.post("/api/projects/{project_id}/source-video")
+def api_upload_source_video(project_id: str, file: UploadFile = File(...)):
+    try:
+        proj = load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="项目不存在")
+
+    pdir = get_project_dir(project_id)
+    ext = Path(file.filename or "source.mp4").suffix.lower() or ".mp4"
+    rel_path = f"source/original{ext}"
+    dest = pdir / rel_path
+    _save_upload(file, dest)
+
+    proj.source_video_path = rel_path
+    # Automatically run initial Step 1 analysis right after upload for smooth UX
+    meta, shots = analyze_video_step1(
+        dest,
+        pdir,
+        cut_sensitivity=proj.cut_sensitivity,
+        min_shot_sec=proj.min_shot_sec,
+    )
+    proj.video_meta = meta
+    proj.shots = shots
+    proj.assets.aspect_ratio = "9:16" if meta.height >= meta.width else "16:9"
+    generate_all_prompts(proj)
+    save_project(proj)
+    return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/analyze")
+def api_reanalyze(project_id: str, req: AnalyzeRequest):
+    try:
+        proj = load_project(project_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="项目不存在")
+
+    if not proj.source_video_path:
+        raise HTTPException(status_code=400, detail="请先上传原视频")
+
+    pdir = get_project_dir(project_id)
+    video_abs = pdir / proj.source_video_path
+    proj.cut_sensitivity = req.cut_sensitivity
+    proj.min_shot_sec = req.min_shot_sec
+
+    meta, shots = analyze_video_step1(
+        video_abs,
+        pdir,
+        cut_sensitivity=req.cut_sensitivity,
+        min_shot_sec=req.min_shot_sec,
+        manual_cut_times=req.manual_cut_times,
+    )
+    proj.video_meta = meta
+    proj.shots = shots
+    generate_all_prompts(proj)
+    save_project(proj)
+    return proj.model_dump()
+
+
+# ─────────────────────────── Step 2: Replacement Assets & Keyframe Anchors ───────────────────────────
+
+@app.post("/api/projects/{project_id}/assets/upload")
+def api_upload_asset(
+    project_id: str,
+    asset_type: str = Form(...),  # model | garment_front | garment_back | product_detail | background
+    file: UploadFile = File(...),
+):
+    field_map = {
+        "model": "model_image_path",
+        "garment_front": "garment_front_path",
+        "garment_back": "garment_back_path",
+        "product_detail": "product_detail_path",
+        "background": "background_image_path",
+    }
+    if asset_type not in field_map:
+        raise HTTPException(status_code=400, detail=f"不支持的素材类型: {asset_type}")
+
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    ext = Path(file.filename or "img.png").suffix.lower() or ".png"
+    rel_path = f"assets/{asset_type}{ext}"
+    _save_upload(file, pdir / rel_path)
+    setattr(proj.assets, field_map[asset_type], rel_path)
+    generate_all_prompts(proj)
+    save_project(proj)
+    return proj.model_dump()
+
+
+@app.put("/api/projects/{project_id}/assets")
+def api_update_assets(project_id: str, req: UpdateAssetsRequest):
+    proj = load_project(project_id)
+    if req.model_desc is not None:
+        proj.assets.model_desc = req.model_desc
+    if req.garment_desc is not None:
+        proj.assets.garment_desc = req.garment_desc
+    if req.background_desc is not None:
+        proj.assets.background_desc = req.background_desc
+    if req.category is not None:
+        proj.assets.category = req.category
+    generate_all_prompts(proj)
+    save_project(proj)
+    return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/shots/{shot_id}/edited-frame")
+def api_upload_edited_frame(
+    project_id: str,
+    shot_id: str,
+    frame_role: str = Form("start"),  # start | end
+    file: UploadFile = File(...),
+):
+    proj = load_project(project_id)
+    shot = next((s for s in proj.shots if s.shot_id == shot_id), None)
+    if not shot:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+
+    pdir = get_project_dir(project_id)
+    ext = Path(file.filename or "frame.png").suffix.lower() or ".png"
+    role = "end" if frame_role == "end" else "start"
+    rel_path = f"edited_frames/{shot_id}_edited_{role}{ext}"
+    _save_upload(file, pdir / rel_path)
+
+    if role == "start":
+        shot.edited_start_frame_path = rel_path
+    else:
+        shot.edited_end_frame_path = rel_path
+
+    # Re-run QA if generated clip already exists
+    if shot.generated_clip_path:
+        shot.qa = evaluate_shot_qa(proj, shot, pdir)
+    save_project(proj)
+    return proj.model_dump()
+
+
+# ─────────────────────────── Step 3: Shot Settings, Flow Task Pack & Flow Clip Upload ───────────────────────────
+
+@app.put("/api/projects/{project_id}/shots/{shot_id}")
+def api_update_shot(project_id: str, shot_id: str, req: UpdateShotRequest):
+    proj = load_project(project_id)
+    shot = next((s for s in proj.shots if s.shot_id == shot_id), None)
+    if not shot:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+
+    if req.shot_note_zh is not None:
+        shot.shot_note_zh = req.shot_note_zh
+    if req.recommended_flow_model is not None:
+        shot.recommended_flow_model = req.recommended_flow_model
+    if req.recommended_flow_mode is not None:
+        shot.recommended_flow_mode = req.recommended_flow_mode
+    if req.recommended_flow_duration is not None:
+        shot.recommended_flow_duration = req.recommended_flow_duration
+    if req.keyframe_prompt_en is not None:
+        shot.keyframe_prompt_en = req.keyframe_prompt_en
+    if req.keyframe_prompt_zh is not None:
+        shot.keyframe_prompt_zh = req.keyframe_prompt_zh
+    if req.flow_prompt_en is not None:
+        shot.flow_prompt_en = req.flow_prompt_en
+    if req.flow_prompt_zh is not None:
+        shot.flow_prompt_zh = req.flow_prompt_zh
+
+    if req.transition_type is not None:
+        if shot.transition_out is None:
+            shot.transition_out = TransitionInfo()
+        shot.transition_out.transition_type = req.transition_type
+        shot.transition_out.label_zh = TRANSITION_LABELS[req.transition_type]
+        shot.transition_out.override_by_user = True
+        if req.transition_duration_ms is not None:
+            shot.transition_out.duration_ms = req.transition_duration_ms
+        elif req.transition_type == "hard_cut":
+            shot.transition_out.duration_ms = 0
+        elif shot.transition_out.duration_ms == 0:
+            shot.transition_out.duration_ms = 240
+    elif req.transition_duration_ms is not None and shot.transition_out is not None:
+        shot.transition_out.duration_ms = req.transition_duration_ms
+        shot.transition_out.override_by_user = True
+
+    save_project(proj)
+    return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/export-flow-pack")
+def api_export_flow_pack(project_id: str):
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    generate_all_prompts(proj)
+    zip_rel = export_flow_task_pack(proj, pdir)
+    proj.task_pack_zip_path = zip_rel
+    save_project(proj)
+    return {
+        "zip_path": zip_rel,
+        "download_url": f"/api/projects/{project_id}/files/{zip_rel}",
+    }
+
+
+@app.post("/api/projects/{project_id}/shots/{shot_id}/flow-output")
+def api_upload_flow_output(project_id: str, shot_id: str, file: UploadFile = File(...)):
+    proj = load_project(project_id)
+    shot = next((s for s in proj.shots if s.shot_id == shot_id), None)
+    if not shot:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+
+    pdir = get_project_dir(project_id)
+    ext = Path(file.filename or "clip.mp4").suffix.lower() or ".mp4"
+    rel_path = f"flow_outputs/{shot_id}_flow{ext}"
+    _save_upload(file, pdir / rel_path)
+    shot.generated_clip_path = rel_path
+
+    # Automatically trigger Step 4A optical-flow & anchor QA!
+    shot.qa = evaluate_shot_qa(proj, shot, pdir)
+    save_project(proj)
+    return proj.model_dump()
+
+
+# ─────────────────────────── Step 4: QA & Final Assembly ───────────────────────────
+
+@app.post("/api/projects/{project_id}/run-qa")
+def api_run_all_qa(project_id: str):
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    for shot in proj.shots:
+        if shot.generated_clip_path:
+            shot.qa = evaluate_shot_qa(proj, shot, pdir)
+    save_project(proj)
+    return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/assemble")
+def api_assemble(project_id: str, settings: Optional[RenderSettings] = None):
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    if settings is not None:
+        proj.render_settings = settings
+
+    final_rel, sbs_rel = assemble_final_video(proj, pdir, proj.render_settings)
+    proj.final_video_path = final_rel
+    proj.side_by_side_path = sbs_rel
+    save_project(proj)
+    return proj.model_dump()

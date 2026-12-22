@@ -1,0 +1,318 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Flow Remake Studio — Google Flow 1:1 视频复刻工作台</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%234f7cff'/%3E%3Cstop offset='1' stop-color='%2300d09c'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='64' height='64' rx='16' fill='url(%23g)'/%3E%3Cpolygon points='25,18 48,32 25,46' fill='%230c0e14'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <div>
+        <h1>Flow Remake Studio</h1>
+        <span class="subtitle">Google Flow 真人穿搭 / 带货 1:1 运镜与转场复刻工作台</span>
+      </div>
+    </div>
+
+    <div class="project-controls">
+      <select id="projectSelect" title="切换项目"></select>
+      <button id="newProjectBtn" class="btn btn-secondary">+ 新建项目</button>
+      <a href="https://flow.google.com" target="_blank" rel="noopener" class="btn btn-accent">
+        打开 Google Flow ↗
+      </a>
+    </div>
+  </header>
+
+  <nav class="stepper" id="stepper">
+    <button class="step-tab active" data-step="1">
+      <span class="step-num">1</span>
+      <div>
+        <div class="step-title">自动拆镜与运镜分析</div>
+        <div class="step-desc">切镜识别 · 光流运镜 · 转场提取</div>
+      </div>
+    </button>
+    <button class="step-tab" data-step="2">
+      <span class="step-num">2</span>
+      <div>
+        <div class="step-title">人景全换首帧锚定</div>
+        <div class="step-desc">上传模特/服装/背景 · Nano Banana 改帧</div>
+      </div>
+    </button>
+    <button class="step-tab" data-step="3">
+      <span class="step-num">3</span>
+      <div>
+        <div class="step-title">Google Flow 生成与回传</div>
+        <div class="step-desc">一键导任务包 · 复制提示词 · 传回片段</div>
+      </div>
+    </button>
+    <button class="step-tab" data-step="4">
+      <span class="step-num">4</span>
+      <div>
+        <div class="step-title">质检、物理转场复原与合成</div>
+        <div class="step-desc">运镜评分 · 甩镜/卡点还原 · 原声成片</div>
+      </div>
+    </button>
+  </nav>
+
+  <main class="container">
+    <div id="toast" class="toast hidden"></div>
+    <div id="loadingOverlay" class="loading-overlay hidden">
+      <div class="spinner"></div>
+      <div id="loadingText">正在处理中...</div>
+    </div>
+
+    <!-- ==================== STEP 1 ==================== -->
+    <section id="step-1" class="step-panel active">
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-header">
+            <h2>1. 上传爆款参考原视频（建议 ≤ 20 秒）</h2>
+            <span class="badge">自动提取原声 + 拆单镜头</span>
+          </div>
+
+          <label class="dropzone" id="sourceDropzone">
+            <input type="file" id="sourceVideoInput" accept="video/*" hidden />
+            <div class="dropzone-inner">
+              <div class="dropzone-icon">🎬</div>
+              <div class="dropzone-title">点击或拖拽上传原视频（MP4 / MOV / WebM）</div>
+              <div class="dropzone-sub">上传后自动识别所有切镜点、运镜轨迹（推拉摇移/手持）与转场类型</div>
+            </div>
+          </label>
+
+          <div id="sourcePreviewWrap" class="video-wrap hidden">
+            <video id="sourceVideoPlayer" controls playsinline></video>
+            <div id="sourceMetaPills" class="meta-pills"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2>拆镜与转场参数微调</h2>
+            <span class="badge badge-muted">支持手动指定切点</span>
+          </div>
+          <div class="form-group">
+            <label>切镜检测灵敏度：<strong id="sensValue">0.52</strong></label>
+            <input type="range" id="cutSensitivity" min="0.20" max="0.90" step="0.02" value="0.52" />
+            <div class="hint">值越高切得越细；如果漏切了快闪转场可调高至 0.65–0.75</div>
+          </div>
+          <div class="form-group">
+            <label>最短单镜头时长（秒）：<strong id="minShotValue">0.8</strong>s</label>
+            <input type="range" id="minShotSec" min="0.4" max="3.0" step="0.1" value="0.8" />
+          </div>
+          <div class="form-group">
+            <label>手动覆盖切镜时间点（可选，逗号分隔秒数）</label>
+            <input type="text" id="manualCutTimes" placeholder="留空自动检测，例如：3.2, 7.8, 13.5" />
+          </div>
+          <button id="reanalyzeBtn" class="btn btn-primary full-width">重新拆镜并分析运镜 / 转场</button>
+
+          <div class="tip-box">
+            <strong>💡 核心原理：</strong>不要把带甩镜/黑屏转场的整条视频直接塞进 Google Flow！本步骤自动拆出干净单镜头并记录每个转场的物理运动参数，留到第 4 步精确还原。
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="card-header">
+          <h2>分镜时间轴 &amp; 运镜 / 转场识别结果</h2>
+          <span id="shotCountBadge" class="badge">共 0 个镜头</span>
+        </div>
+        <div id="timelineContainer" class="timeline-list">
+          <div class="empty-state">请先上传一条参考原视频开始第 1 步分析</div>
+        </div>
+        <div class="panel-footer">
+          <button class="btn btn-primary" onclick="goToStep(2)">下一步：配置替换素材与首帧锚点 →</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== STEP 2 ==================== -->
+    <section id="step-2" class="step-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>2A. 上传“人 + 服装/商品 + 背景”替换素材</h2>
+          <span class="badge">修改描述自动刷新全镜头提示词</span>
+        </div>
+
+        <div class="assets-upload-grid">
+          <div class="asset-slot" data-asset="model">
+            <div class="asset-label">新模特参考图</div>
+            <div class="asset-preview" id="preview-model">点击上传</div>
+            <input type="file" accept="image/*" hidden />
+          </div>
+          <div class="asset-slot" data-asset="garment_front">
+            <div class="asset-label">服装/商品正面图（必传）</div>
+            <div class="asset-preview" id="preview-garment_front">点击上传</div>
+            <input type="file" accept="image/*" hidden />
+          </div>
+          <div class="asset-slot" data-asset="garment_back">
+            <div class="asset-label">服装背面图（有转身必传）</div>
+            <div class="asset-preview" id="preview-garment_back">点击上传</div>
+            <input type="file" accept="image/*" hidden />
+          </div>
+          <div class="asset-slot" data-asset="product_detail">
+            <div class="asset-label">面料/细节/Logo特写</div>
+            <div class="asset-preview" id="preview-product_detail">点击上传</div>
+            <input type="file" accept="image/*" hidden />
+          </div>
+          <div class="asset-slot" data-asset="background">
+            <div class="asset-label">新场景背景图</div>
+            <div class="asset-preview" id="preview-background">点击上传</div>
+            <input type="file" accept="image/*" hidden />
+          </div>
+        </div>
+
+        <div class="grid-3 mt-16">
+          <div class="form-group">
+            <label>业务品类</label>
+            <select id="assetCategory">
+              <option value="fashion">穿搭 / 服装展示 (OOTD)</option>
+              <option value="ecommerce_product">电商标品带货（美妆/数码/日百）</option>
+              <option value="lifestyle">生活方式 / 探店博主</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>新模特特征描述</label>
+            <input type="text" id="modelDesc" />
+          </div>
+          <div class="form-group">
+            <label>新背景场景描述</label>
+            <input type="text" id="backgroundDesc" />
+          </div>
+        </div>
+        <div class="form-group">
+          <label>服装 / 商品细节锁定描述（越具体越不易变形）</label>
+          <input type="text" id="garmentDesc" />
+        </div>
+        <button id="saveAssetsBtn" class="btn btn-primary">保存素材设定并重新生成全套提示词</button>
+      </div>
+
+      <div class="card mt-16">
+        <div class="card-header">
+          <h2>2B. 逐镜首帧锚定（用 Google Flow 的 Nano Banana 3 / Pro 改首帧）</h2>
+          <span class="badge badge-muted">锁死姿势构图，提前肉眼核对衣服版型</span>
+        </div>
+        <div class="tip-box">
+          <strong>📌 操作方式：</strong>下载每个镜头的「原片首帧」→ 在 Google Flow 切换到图片模型（Nano Banana 3 / Pro），同时上传原片首帧 + 你的模特/服装/背景图 → 粘贴下方提示词生成改后首帧 → 传回这里锁定锚点。
+        </div>
+        <div id="step2ShotList" class="shot-cards"></div>
+        <div class="panel-footer">
+          <button class="btn btn-secondary" onclick="goToStep(1)">← 返回第 1 步</button>
+          <button class="btn btn-primary" onclick="goToStep(3)">下一步：导出 Google Flow 任务包并生成视频 →</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== STEP 3 ==================== -->
+    <section id="step-3" class="step-panel">
+      <div class="card highlight-card">
+        <div class="card-header">
+          <h2>3A. 一键打包 Google Flow 素材与提示词任务包</h2>
+          <div class="header-actions">
+            <button id="exportPackBtn" class="btn btn-accent">📦 导出 Google Flow 任务包 (.zip)</button>
+            <a id="downloadPackLink" class="btn btn-secondary hidden" download>⬇️ 重新下载 ZIP</a>
+          </div>
+        </div>
+        <div class="flow-tips-grid">
+          <div class="mini-tip">
+            <strong>① 选对模型</strong>
+            <p>运镜/动作复杂镜头选 <b>Omni Flash 1.2</b>（上传原单镜头作参考 + 改后首帧）；慢推拉镜头可用 <b>Frames to Video（首尾帧）</b>。</p>
+          </div>
+          <div class="mini-tip">
+            <strong>② 360p 省积分法</strong>
+            <p>在 Google Flow 中先用 <b>Omni Flash 1.2 (360p)</b> 测动作和衣服一致性（仅 1/3 积分），满意后再免费升 <b>1080p</b> 下载！</p>
+          </div>
+          <div class="mini-tip">
+            <strong>③ 别写转场词</strong>
+            <p>单镜头只需把人物动作和服装拍稳，<b>所有甩镜、闪黑、变焦卡点转场与原音轨</b>留给第 4 步自动 1:1 复原。</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="card-header">
+          <h2>3B. 逐镜提示词复制 &amp; 回传 Google Flow 生成片段</h2>
+          <span id="flowProgressBadge" class="badge">已回传 0 / 0 个镜头</span>
+        </div>
+        <div id="step3ShotList" class="shot-cards"></div>
+        <div class="panel-footer">
+          <button class="btn btn-secondary" onclick="goToStep(2)">← 返回第 2 步</button>
+          <button class="btn btn-primary" onclick="goToStep(4)">下一步：自动质检与 1:1 转场合成 →</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== STEP 4 ==================== -->
+    <section id="step-4" class="step-panel">
+      <div class="card">
+        <div class="card-header">
+          <h2>4A. 光流运镜还原度 &amp; 服装锚点自动质检</h2>
+          <button id="runQaBtn" class="btn btn-secondary">🔄 重新运行全部质检</button>
+        </div>
+        <div id="qaTableContainer"></div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="card-header">
+          <h2>4B. 物理转场复原 + 原音轨无损合成</h2>
+          <span class="badge">未上传的镜头会自动用原片占位，方便边做边预览</span>
+        </div>
+
+        <div class="grid-4">
+          <div class="form-group">
+            <label>音频轨道</label>
+            <select id="renderAudioMode">
+              <option value="original">保留原视频无损音轨（推荐）</option>
+              <option value="mute">静音导出</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>镜头时长对齐策略</label>
+            <select id="renderTimingMode">
+              <option value="speed_match">智能变速 1:1 踩点对齐（推荐）</option>
+              <option value="trim_pad">按原时长精确裁切/补帧</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>输出帧率 (FPS)</label>
+            <select id="renderFps">
+              <option value="30">30 fps（抖音/小红书标准）</option>
+              <option value="24">24 fps（电影感）</option>
+              <option value="60">60 fps（高帧率丝滑）</option>
+            </select>
+          </div>
+          <div class="form-group checkbox-stack">
+            <label><input type="checkbox" id="renderPreserveTransitions" checked /> 复原全部甩镜/变焦/黑屏转场</label>
+            <label><input type="checkbox" id="renderSideBySide" checked /> 同步生成“原片 vs 复刻”左右对比视频</label>
+          </div>
+        </div>
+
+        <button id="assembleBtn" class="btn btn-accent full-width large-btn">
+          🚀 一键合成 1:1 复刻最终成片
+        </button>
+
+        <div id="finalResultWrap" class="grid-2 mt-16 hidden">
+          <div class="result-box">
+            <div class="result-head">
+              <h3>最终 1:1 复刻成片</h3>
+              <a id="downloadFinalBtn" class="btn btn-primary btn-sm" download="final_remake.mp4">⬇️ 下载成片 MP4</a>
+            </div>
+            <video id="finalVideoPlayer" controls playsinline></video>
+          </div>
+          <div class="result-box" id="sbsBox">
+            <div class="result-head">
+              <h3>原片（左）vs 复刻成片（右）同步对比</h3>
+              <a id="downloadSbsBtn" class="btn btn-secondary btn-sm" download="side_by_side_compare.mp4">⬇️ 下载对比视频</a>
+            </div>
+            <video id="sbsVideoPlayer" controls playsinline></video>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
