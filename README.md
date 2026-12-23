@@ -80,6 +80,25 @@ uvicorn app.main:app --host 127.0.0.1 --port 8765 --reload
     * **第 4 步**：光流运镜评分 + VLM 3 帧质检 + 物理级转场复原与原音轨 1:1 合成。
 * *安全提示：`.env` 已被加入 `.gitignore`，切勿将任何 API Key 提交到公开仓库。*
 
+### 5. 内置浏览器直控 Google Flow（植入 `hualun-hajimi-flow` + Windows 原生 Chrome/Edge CDP 桥接）
+无需升级 Gemini Paid API，直接操控你本机已登录的 Chrome / Edge 浏览器自动操作 `flow.google.com`（使用你自己的 Flow 点数，**不导出 Cookie**，内置**点数上限拦截锁**与防重复提交队列）：
+
+1. **双击 `launch_chrome_for_flow.bat`**（自动以 `--remote-debugging-port=9222 --lang=zh-CN` 启动独立配置窗口，首次手动登录一次 `flow.google.com` 即可长期保持登录态）；
+2. **双击 `start.bat`** 启动工作台，右上角 **`🌐 浏览器操控 Flow`** 变绿显示「已就绪」后，即可在第 2/3 步一键自动上传素材、核对点数报价、生成并下载回传；
+3. **让本地 Antigravity 桌面端全自动「生成 → 看成片 → 改代码优化」闭环**：
+   在你的 Windows 电脑上用 **Antigravity 桌面端（本地工作区模式）** 打开本项目文件夹，直接运行内置闭环自测脚本：
+   ```bat
+   .venv\Scripts\python.exe scripts\auto_flow_eval.py ^
+     --video "F:\AI视频素材\source.mp4" ^
+     --model "F:\AI视频素材\model.jpg" ^
+     --garment "F:\AI视频素材\garment.jpg" ^
+     --background "F:\AI视频素材\bg.jpg" ^
+     --resolution 360 --max-video-credits 50
+   ```
+   脚本会自动驱动本机 Flow 生成视频、完成 DTW 逐帧对齐与运镜锁死、导出 6 格对比图 `eval_sbs_contact_sheet.jpg` 与结构化质检报告 `eval_report.json`，供本地 AI Agent 目检画质并持续迭代优化代码！
+
+> *鸣谢与声明：浏览器排队与报价核对核心基于 MIT 开源项目 [JasonHualun/hualun-hajimi-flow](https://github.com/JasonHualun/hualun-hajimi-flow)（作者：AI训练师花伦），已做 Windows 原生文件锁与 Chrome/Edge CDP 桥接适配。自动化浏览器操作属非官方方式，请自行控制使用频率与点数上限；遇到登录/验证码会自动暂停交由本人处理。*
+
 ---
 
 ## 三、二次开发与开源优化切入点（面向开发者）

@@ -30,6 +30,12 @@ if not exist ".venv\Scripts\python.exe" (
     .venv\Scripts\pip.exe install -r requirements.txt
 )
 
+.venv\Scripts\python.exe -c "import playwright" >nul 2>nul
+if errorlevel 1 (
+    echo [更新] 检测到新版本依赖，正在补充安装 playwright 浏览器连接包...
+    .venv\Scripts\pip.exe install -r requirements.txt -q
+)
+
 set PORT=8765
 echo [2/2] 正在启动 Flow Remake Studio，稍后将自动打开浏览器...
 echo       访问地址：http://127.0.0.1:%PORT%

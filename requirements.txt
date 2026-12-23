@@ -7,3 +7,4 @@ numpy>=1.26.0
 Pillow>=10.4.0
 httpx>=0.27.0
 google-genai>=3.8.0
+playwright>=1.48.0

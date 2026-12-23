@@ -20,12 +20,67 @@
     <div class="project-controls">
       <select id="projectSelect" title="切换项目"></select>
       <button id="newProjectBtn" type="button" class="btn btn-secondary">+ 新建项目</button>
+      <button id="hualunConfigBtn" type="button" class="btn btn-secondary" onclick="window.openHualunModal && window.openHualunModal()">🌐 浏览器操控 Flow: 检测中</button>
       <button id="apiConfigBtn" type="button" class="btn btn-secondary" onclick="window.openApiModal && window.openApiModal()">🔑 Gemini API: 未配置</button>
       <a href="https://flow.google.com" target="_blank" rel="noopener" class="btn btn-accent">
         打开 Google Flow ↗
       </a>
     </div>
   </header>
+
+  <div id="hualunModal" class="modal-backdrop hidden" onclick="if (event.target === this && window.closeHualunModal) window.closeHualunModal()">
+    <div class="modal-card">
+      <div class="card-header">
+        <h2>🌐 本地浏览器直控 Google Flow（内置 hualun-hajimi-flow）</h2>
+        <button id="closeHualunModalBtn" type="button" class="btn btn-secondary btn-sm" onclick="window.closeHualunModal && window.closeHualunModal()">✕</button>
+      </div>
+      <div class="tip-box" style="margin-top:0;margin-bottom:12px;">
+        <strong>Windows 2 步启用（使用你自己的 Flow 账号点数，不导出 Cookie）：</strong><br/>
+        ① 双击项目文件夹里的 <code>launch_chrome_for_flow.bat</code>，在弹出的中文 Chrome/Edge 窗口登录 <code>flow.google.com</code>；<br/>
+        ② 点下方「🔍 重新检测浏览器」显示绿色就绪后，即可在第 2/3 步点 <b>🌐 浏览器操控 Flow</b> 自动上传、读报价、提交、下载与验收！<br/>
+        <span class="hint">⚠️ 非官方浏览器自动化，请自行控制点数上限与频率；遇登录/人机验证会自动暂停交给你本人处理。</span>
+      </div>
+      <div id="hualunStatusBox" class="tip-box" style="margin-top:0;margin-bottom:12px;">正在检测本机 Chrome/Edge (9222)...</div>
+      <div class="grid-2">
+        <div class="form-group">
+          <label>改首帧模型（第 2 步）</label>
+          <select id="hualunImageModel">
+            <option value="Nano Banana 3" selected>Nano Banana 3</option>
+            <option value="Nano Banana 2.1">Nano Banana 2.1</option>
+            <option value="Nano Banana Pro">Nano Banana Pro</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>单张改首帧点数上限（超限拦截）</label>
+          <input type="number" id="hualunMaxImgCredits" value="20" min="0" max="500" />
+        </div>
+      </div>
+      <div class="grid-2">
+        <div class="form-group">
+          <label>视频生成分辨率（省点建议先 360p）</label>
+          <select id="hualunVideoRes">
+            <option value="360" selected>360p 测款（省 2/3 点数）</option>
+            <option value="720">720p 原生高清</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label>下载分辨率 &amp; 单镜点数上限</label>
+          <div style="display:flex;gap:8px;">
+            <select id="hualunOutRes">
+              <option value="360">下 360p</option>
+              <option value="720" selected>下 720p</option>
+              <option value="1080">免费升 1080p</option>
+            </select>
+            <input type="number" id="hualunMaxVidCredits" value="60" min="0" max="500" style="width:90px;" title="单镜头视频最大允许点数" />
+          </div>
+        </div>
+      </div>
+      <div class="panel-footer" style="gap:10px;">
+        <button id="refreshHualunBtn" type="button" class="btn btn-primary">🔍 重新检测本机浏览器</button>
+        <button type="button" class="btn btn-secondary" onclick="window.closeHualunModal && window.closeHualunModal()">关闭</button>
+      </div>
+    </div>
+  </div>
 
   <div id="apiModal" class="modal-backdrop hidden" onclick="if (event.target === this && window.closeApiModal) window.closeApiModal()">
     <div class="modal-card">
@@ -362,6 +417,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=1.3.0"></script>
+  <script src="/static/app.js?v=1.4.0"></script>
 </body>
 </html>

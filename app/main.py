@@ -30,6 +30,11 @@ from .pipeline.gemini_engine import (
     sanitize_error,
     set_runtime_api_key,
 )
+from .pipeline.hualun_flow_engine import (
+    edit_keyframe_via_hualun,
+    generate_shot_video_via_hualun,
+    get_hualun_status,
+)
 from .pipeline.step1_analyzer import TRANSITION_LABELS, analyze_video_step1
 from .pipeline.step2_prompts import export_flow_task_pack, generate_all_prompts
 from .pipeline.step4_assembler import assemble_final_video
@@ -567,3 +572,88 @@ def api_assemble(project_id: str, settings: Optional[RenderSettings] = None):
     proj.side_by_side_path = sbs_rel
     save_project(proj)
     return proj.model_dump()
+
+
+# ─────────────────────────── Browser Flow Automation (hualun-hajimi-flow) ───────────────────────────
+
+class HualunEditFrameRequest(BaseModel):
+    frame_role: Literal["start", "end"] = "start"
+    model: str = "Nano Banana 3"
+    max_credits: int = 20
+    own_media: bool = True
+    tab: Optional[str] = None
+
+
+class HualunGenerateVideoRequest(BaseModel):
+    model: str = "Omni 1.2 Flash"
+    resolution: Literal["360", "720"] = "360"
+    output_resolution: Literal["360", "720", "1080"] = "720"
+    max_credits: int = 60
+    own_media: bool = True
+    use_pass1_only: bool = False
+    run_vlm_qa: bool = True
+    tab: Optional[str] = None
+
+
+@app.get("/api/hualun/status")
+def api_hualun_status():
+    return get_hualun_status()
+
+
+@app.post("/api/projects/{project_id}/shots/{shot_id}/hualun-edit-frame")
+def api_hualun_edit_frame(project_id: str, shot_id: str, req: HualunEditFrameRequest):
+    proj = load_project(project_id)
+    shot = next((s for s in proj.shots if s.shot_id == shot_id), None)
+    if not shot:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+    pdir = get_project_dir(project_id)
+    try:
+        res = edit_keyframe_via_hualun(
+            project=proj,
+            shot=shot,
+            project_dir=pdir,
+            frame_role=req.frame_role,
+            model=req.model,
+            max_credits=req.max_credits,
+            own_media=req.own_media,
+            tab=req.tab,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=sanitize_error(e))
+
+    if req.frame_role == "end":
+        shot.edited_end_frame_path = res["rel_path"]
+    else:
+        shot.edited_start_frame_path = res["rel_path"]
+    save_project(proj)
+    return {"credits": res["credits"], "tab": res["tab"], "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/shots/{shot_id}/hualun-generate-video")
+def api_hualun_generate_video(project_id: str, shot_id: str, req: HualunGenerateVideoRequest):
+    proj = load_project(project_id)
+    shot = next((s for s in proj.shots if s.shot_id == shot_id), None)
+    if not shot:
+        raise HTTPException(status_code=404, detail="镜头不存在")
+    pdir = get_project_dir(project_id)
+    try:
+        res = generate_shot_video_via_hualun(
+            project=proj,
+            shot=shot,
+            project_dir=pdir,
+            model=req.model,
+            resolution=req.resolution,
+            output_resolution=req.output_resolution,
+            max_credits=req.max_credits,
+            own_media=req.own_media,
+            use_pass1_only=req.use_pass1_only,
+            tab=req.tab,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=sanitize_error(e))
+
+    shot.generated_clip_path = res["rel_path"]
+    vlm_hook = run_gemini_vlm_qa if (req.run_vlm_qa and get_api_key()) else None
+    shot.qa = evaluate_shot_qa(proj, shot, pdir, vlm_hook=vlm_hook)
+    save_project(proj)
+    return {"credits": res["credits"], "tab": res["tab"], "project": proj.model_dump()}

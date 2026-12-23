@@ -1,6 +1,28 @@
 let currentProject = null;
 let allProjects = [];
 let geminiConfigured = false;
+let hualunReady = false;
+
+async function refreshHualunStatus(showFeedback = false) {
+  try {
+    const st = await apiFetch("/api/hualun/status");
+    hualunReady = !!st.ready;
+    const btn = document.getElementById("hualunConfigBtn");
+    if (btn) {
+      btn.textContent = hualunReady
+        ? `🌐 浏览器操控 Flow: 已就绪${st.flow_project_tab ? ` (${st.flow_project_tab})` : ""}`
+        : "🌐 浏览器操控 Flow: 未连接";
+      btn.classList.toggle("btn-accent", hualunReady);
+      btn.classList.toggle("btn-secondary", !hualunReady);
+    }
+    const box = document.getElementById("hualunStatusBox");
+    if (box) box.textContent = st.message || "";
+    if (showFeedback) showToast(st.message || "检测完成");
+  } catch (e) {
+    hualunReady = false;
+    if (showFeedback) showToast("浏览器状态检测失败: " + e.message);
+  }
+}
 
 async function refreshGeminiStatus() {
   try {
@@ -272,8 +294,9 @@ function renderStep2() {
           <div>
             <div class="prompt-zh-note">${escapeHtml(s.keyframe_prompt_zh)}</div>
             <textarea class="prompt-area" id="kf-prompt-${s.shot_id}">${escapeHtml(s.keyframe_prompt_en)}</textarea>
-            <div class="inline-actions">
-              <button class="btn btn-primary btn-sm" onclick="apiEditFrame('${s.shot_id}', 'start')">✨ API 一键改此首帧</button>
+            <div class="inline-actions" style="flex-wrap:wrap;">
+              <button class="btn btn-primary btn-sm" onclick="hualunEditFrame('${s.shot_id}', 'start')">🌐 浏览器操控 Flow 改首帧</button>
+              <button class="btn btn-secondary btn-sm" onclick="apiEditFrame('${s.shot_id}', 'start')">✨ API 改首帧</button>
               <button class="btn btn-accent btn-sm" onclick="copyText(document.getElementById('kf-prompt-${s.shot_id}').value, 'Nano Banana 改图提示词')">📋 复制 Nano Banana 提示词</button>
               <button class="btn btn-secondary btn-sm" onclick="savePromptEdit('${s.shot_id}', 'keyframe')">保存修改</button>
               <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
@@ -286,6 +309,31 @@ function renderStep2() {
       </div>
     `)
     .join("");
+}
+
+async function hualunEditFrame(shotId, role = "start") {
+  if (!hualunReady) {
+    window.openHualunModal && window.openHualunModal();
+    showToast("请先双击 launch_chrome_for_flow.bat 启动并登录 Chrome/Edge");
+    return;
+  }
+  const model = document.getElementById("hualunImageModel")?.value || "Nano Banana 3";
+  const maxCredits = Number(document.getElementById("hualunMaxImgCredits")?.value || 20);
+  setLoading(true, `正在通过本机浏览器操控 Google Flow (${model}) 改 ${shotId} 首帧（已开启 ${maxCredits} 点上限锁）...`);
+  try {
+    const res = await apiFetch(`/api/projects/${currentProject.project_id}/shots/${shotId}/hualun-edit-frame`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ frame_role: role, model, max_credits: maxCredits, own_media: true }),
+    });
+    currentProject = res.project || res;
+    showToast(`🌐 ${shotId} 浏览器改首帧完成（消耗 ${res.credits ?? 0} 点）！`);
+    renderAll();
+  } catch (e) {
+    showToast("浏览器改首帧中断: " + e.message);
+  } finally {
+    setLoading(false);
+  }
 }
 
 async function apiEditFrame(shotId, role = "start") {
@@ -400,7 +448,8 @@ function renderStep3() {
               <div class="prompt-zh-note">${escapeHtml(s.flow_prompt_zh)}</div>
               <textarea class="prompt-area" id="flow-prompt-${s.shot_id}">${escapeHtml(s.flow_prompt_en)}</textarea>
               <div class="inline-actions" style="flex-wrap:wrap;">
-                <button class="btn btn-primary btn-sm" onclick="apiGenerateShotVideo('${s.shot_id}')">🎬 API 一键生成</button>
+                <button class="btn btn-primary btn-sm" onclick="hualunGenerateShotVideo('${s.shot_id}')">🌐 浏览器操控 Flow 生成</button>
+                <button class="btn btn-secondary btn-sm" onclick="apiGenerateShotVideo('${s.shot_id}')">🎬 API 生成</button>
                 <button class="btn btn-accent btn-sm" onclick="copyText(document.getElementById('flow-prompt-${s.shot_id}').value, '单步原地编辑提示词')">📋 复制单步编辑提示词</button>
                 ${s.flow_pass1_prompt_en ? `<button class="btn btn-secondary btn-sm" onclick="copyShotTwoPass('${s.shot_id}', 1)">🔒 复制两步法 Pass 1（先换人衣留原背景）</button>` : ""}
                 ${s.flow_pass2_prompt_en ? `<button class="btn btn-secondary btn-sm" onclick="copyShotTwoPass('${s.shot_id}', 2)">🌆 复制两步法 Pass 2（同对话换背景）</button>` : ""}
@@ -419,6 +468,39 @@ function copyShotTwoPass(shotId, passNum) {
   if (!s) return;
   const txt = passNum === 1 ? s.flow_pass1_prompt_en : s.flow_pass2_prompt_en;
   copyText(txt || "", passNum === 1 ? "两步锁定法 Pass 1 提示词" : "两步锁定法 Pass 2 提示词");
+}
+
+async function hualunGenerateShotVideo(shotId) {
+  if (!hualunReady) {
+    window.openHualunModal && window.openHualunModal();
+    showToast("请先双击 launch_chrome_for_flow.bat 启动并登录 Chrome/Edge");
+    return;
+  }
+  const resolution = document.getElementById("hualunVideoRes")?.value || "360";
+  const outputResolution = document.getElementById("hualunOutRes")?.value || "720";
+  const maxCredits = Number(document.getElementById("hualunMaxVidCredits")?.value || 60);
+  setLoading(true, `正在通过本机浏览器操控 Google Flow 生成 ${shotId}（${resolution}p → ${outputResolution}p，点数上限 ${maxCredits}）...`);
+  try {
+    const res = await apiFetch(`/api/projects/${currentProject.project_id}/shots/${shotId}/hualun-generate-video`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "Omni 1.2 Flash",
+        resolution,
+        output_resolution: outputResolution,
+        max_credits: maxCredits,
+        own_media: true,
+        run_vlm_qa: true,
+      }),
+    });
+    currentProject = res.project || res;
+    showToast(`🌐 ${shotId} 浏览器生成与自动质检完成（消耗 ${res.credits ?? 0} 点）！`);
+    renderAll();
+  } catch (e) {
+    showToast("浏览器操控 Flow 中断: " + e.message);
+  } finally {
+    setLoading(false);
+  }
 }
 
 async function apiGenerateShotVideo(shotId) {
@@ -898,6 +980,19 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   });
 
+  const hualunModal = document.getElementById("hualunModal");
+  window.openHualunModal = () => {
+    if (hualunModal) {
+      hualunModal.classList.remove("hidden");
+      refreshHualunStatus(false);
+    }
+  };
+  window.closeHualunModal = () => {
+    if (hualunModal) hualunModal.classList.add("hidden");
+  };
+  document.getElementById("refreshHualunBtn")?.addEventListener("click", () => refreshHualunStatus(true));
+
+  refreshHualunStatus(false);
   refreshGeminiStatus();
   refreshProjects();
 });

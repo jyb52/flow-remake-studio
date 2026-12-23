@@ -1,0 +1,374 @@
+from __future__ import annotations
+
+"""
+Browser-Driven Google Flow Automation Engine powered by vendored `hualun-hajimi-flow` (MIT, AI训练师花伦)
++ Native Windows/macOS/Linux Chrome/Edge CDP Playwright Bridge (`tools/win_cdp_bridge.py`).
+
+Safety guarantees inherited from `hualun-hajimi-flow`:
+  1. Never exports cookies or auth tokens; operates strictly through the user's already-logged-in local browser.
+  2. Always reads live credit quote (`quote`) before submitting and refuses if `credits > max_credits`.
+  3. Serial queue & idempotent request IDs prevent duplicate credit charges on retry/timeout.
+  4. Pauses & hands browser to user on login, CAPTCHA, or media-rights confirmation (never bypasses).
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, List, Optional
+
+from ..models import ProjectData, ShotInfo
+from ..storage import BASE_DIR
+
+HUALUN_SCRIPT = BASE_DIR / "vendor" / "hualun_hajimi_flow" / "hualun_flow.py"
+CDP_BRIDGE_SCRIPT = BASE_DIR / "tools" / "win_cdp_bridge.py"
+DEFAULT_CDP_URL = os.environ.get("HUALUN_CDP_URL", "http://127.0.0.1:9222").strip()
+DEFAULT_STATE_DIR = BASE_DIR / "workspace_projects" / "_hualun_state"
+
+
+def _cdp_is_alive(cdp_url: str = DEFAULT_CDP_URL) -> tuple[bool, str]:
+    try:
+        with urllib.request.urlopen(f"{cdp_url.rstrip('/')}/json/version", timeout=1.5) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            return True, str(data.get("Browser") or "Chrome/Edge CDP")
+    except Exception as e:
+        return False, str(e)[:120]
+
+
+def _playwright_installed() -> bool:
+    try:
+        import playwright  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _ego_installed() -> bool:
+    ego = shutil.which("ego-browser") or str(Path.home() / ".local" / "bin" / "ego-browser")
+    return Path(ego).is_file()
+
+
+def _build_env(cdp_url: str = DEFAULT_CDP_URL, state_dir: Optional[Path] = None) -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["HUALUN_FLOW_STATE"] = str(state_dir or DEFAULT_STATE_DIR)
+    env["HUALUN_CDP_URL"] = cdp_url
+    # Prefer user's custom HUALUN_FLOW_BROWSER_CMD; otherwise use our native Chrome/Edge CDP bridge
+    # whenever CDP is active OR Ego is absent (Windows default!).
+    if not env.get("HUALUN_FLOW_BROWSER_CMD"):
+        cdp_ok, _ = _cdp_is_alive(cdp_url)
+        if cdp_ok or not _ego_installed():
+            py_exe = sys.executable
+            env["HUALUN_FLOW_BROWSER_CMD"] = f'"{py_exe}" "{CDP_BRIDGE_SCRIPT}"'
+    return env
+
+
+def run_hualun_cli(
+    cli_args: List[str],
+    cdp_url: str = DEFAULT_CDP_URL,
+    timeout: int = 360,
+    state_dir: Optional[Path] = None,
+) -> Any:
+    """Invoke vendored `hualun_flow.py` and parse its JSON response cleanly."""
+    if not HUALUN_SCRIPT.exists():
+        raise RuntimeError(f"缺少内嵌的 hualun-flow 脚本: {HUALUN_SCRIPT}")
+
+    env = _build_env(cdp_url=cdp_url, state_dir=state_dir)
+    cmd = [sys.executable, str(HUALUN_SCRIPT), *cli_args]
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=timeout,
+    )
+    out_raw = (proc.stdout or "").strip()
+    err_raw = (proc.stderr or "").strip()
+
+    parsed: Any = None
+    if out_raw:
+        try:
+            parsed = json.loads(out_raw)
+        except json.JSONDecodeError:
+            parsed = out_raw
+
+    if proc.returncode != 0:
+        if isinstance(parsed, dict) and parsed.get("reason"):
+            raise RuntimeError(f"hualun-flow 暂停/失败: {parsed['reason']}")
+        raise RuntimeError(f"hualun-flow 执行失败 ({proc.returncode}): {(err_raw or out_raw)[:400]}")
+
+    if isinstance(parsed, dict) and parsed.get("status") == "blocked":
+        raise RuntimeError(f"hualun-flow 阻塞: {parsed.get('reason') or '请检查浏览器登录或验证状态'}")
+
+    return parsed
+
+
+def get_hualun_status(cdp_url: str = DEFAULT_CDP_URL) -> dict[str, Any]:
+    """Check whether local Chrome/Edge CDP (Windows) or Ego browser (macOS/Linux) is ready for Flow automation."""
+    cdp_ok, cdp_info = _cdp_is_alive(cdp_url)
+    pw_ok = _playwright_installed()
+    ego_ok = _ego_installed()
+
+    tabs: List[dict] = []
+    flow_project_tab: Optional[str] = None
+    probe_err: Optional[str] = None
+
+    if (cdp_ok and pw_ok) or ego_ok:
+        try:
+            res = run_hualun_cli(["tabs"], cdp_url=cdp_url, timeout=20)
+            if isinstance(res, dict):
+                tabs = res.get("tabs", [])
+                for t in tabs:
+                    if re.match(r"^https://flow\.google\.com/project/[0-9a-f-]+", str(t.get("url") or "")):
+                        flow_project_tab = t.get("tab")
+                        break
+        except Exception as e:
+            probe_err = str(e)[:260]
+
+    ready = bool(((cdp_ok and pw_ok) or ego_ok) and not probe_err)
+    if ready:
+        mode = "chrome_cdp" if (cdp_ok and pw_ok) else "ego_browser"
+        msg = (
+            f"✅ 浏览器控制已就绪（{cdp_info if mode == 'chrome_cdp' else 'Ego Browser'}）"
+            + (f" · 已检测到 Flow 项目页 {flow_project_tab}" if flow_project_tab else " · 将自动新建 Flow 项目页")
+        )
+    elif cdp_ok and not pw_ok:
+        mode = "missing_playwright"
+        msg = "⚠️ 已检测到 Chrome/Edge 9222 调试端口，但缺少 Python `playwright` 包，请运行 `pip install playwright`"
+    elif not cdp_ok and not ego_ok:
+        mode = "browser_not_started"
+        msg = "未检测到已开启 9222 调试端口的 Chrome/Edge。Windows 请双击项目目录中的 `launch_chrome_for_flow.bat` 启动并登录 flow.google.com。"
+    else:
+        mode = "error"
+        msg = f"⚠️ 浏览器桥接检查异常：{probe_err}"
+
+    return {
+        "ready": ready,
+        "mode": mode,
+        "cdp_url": cdp_url,
+        "cdp_alive": cdp_ok,
+        "playwright_installed": pw_ok,
+        "ego_installed": ego_ok,
+        "flow_project_tab": flow_project_tab,
+        "tabs": tabs,
+        "message": msg,
+    }
+
+
+def ensure_flow_project_tab(tab_override: Optional[str] = None, cdp_url: str = DEFAULT_CDP_URL) -> str:
+    """Reuse an open Flow project tab or open https://flow.google.com/ and click '新建项目'."""
+    if tab_override:
+        return tab_override
+
+    st = get_hualun_status(cdp_url=cdp_url)
+    if not st["ready"]:
+        raise RuntimeError(st["message"])
+    if st.get("flow_project_tab"):
+        return str(st["flow_project_tab"])
+
+    opened = run_hualun_cli(["open", "--url", "https://flow.google.com/", "--new-project"], cdp_url=cdp_url, timeout=90)
+    if isinstance(opened, dict) and opened.get("tab"):
+        return str(opened["tab"])
+    raise RuntimeError(f"打开 Google Flow 新项目失败: {opened}")
+
+
+def _extract_result_file(work_res: Any) -> Optional[Path]:
+    if isinstance(work_res, dict):
+        f = work_res.get("file")
+        if f and Path(f).exists():
+            return Path(f)
+        files = work_res.get("files") or []
+        for cand in files:
+            if cand and Path(cand).exists():
+                return Path(cand)
+    return None
+
+
+def edit_keyframe_via_hualun(
+    project: ProjectData,
+    shot: ShotInfo,
+    project_dir: Path,
+    frame_role: str = "start",
+    model: str = "Nano Banana 3",
+    max_credits: int = 20,
+    own_media: bool = True,
+    tab: Optional[str] = None,
+    cdp_url: str = DEFAULT_CDP_URL,
+) -> dict[str, Any]:
+    """
+    Drive local logged-in Google Flow via `hualun-flow` to edit `shot_XX_start.png` using Nano Banana,
+    verifying credits against `max_credits` before submission and saving the downloaded PNG.
+    """
+    role = "end" if frame_role == "end" else "start"
+    src_rel = shot.end_frame_path if role == "end" else shot.start_frame_path
+    if not src_rel or not (project_dir / src_rel).exists():
+        raise FileNotFoundError(f"缺少镜头原片{'尾帧' if role == 'end' else '首帧'}图像")
+
+    active_tab = ensure_flow_project_tab(tab_override=tab, cdp_url=cdp_url)
+    aspect = project.assets.aspect_ratio if project.assets.aspect_ratio in ("16:9", "9:16", "4:3", "1:1", "3:4") else "9:16"
+
+    # 1. Configure Flow UI for Image mode
+    run_hualun_cli(
+        ["configure", "--tab", active_tab, "--kind", "image", "--model", model, "--aspect", aspect, "--count", "1"],
+        cdp_url=cdp_url,
+    )
+
+    # 2. Attach reference images: original keyframe + model + garment + background
+    ref_files: List[Path] = [project_dir / src_rel]
+    for attr in ("model_image_path", "garment_front_path", "background_image_path"):
+        rel = getattr(project.assets, attr, None)
+        if rel and (project_dir / rel).exists():
+            ref_files.append(project_dir / rel)
+
+    for fp in ref_files:
+        args = ["attach-file", "--tab", active_tab, "--slot", "ingredient", "--file", str(fp.resolve())]
+        if own_media:
+            args.append("--own-media")
+        run_hualun_cli(args, cdp_url=cdp_url)
+
+    # 3. Quote credits & enforce safety budget
+    quote_obj = run_hualun_cli(["quote", "--tab", active_tab], cdp_url=cdp_url)
+    credits = int(quote_obj.get("credits", 0)) if isinstance(quote_obj, dict) else 0
+    if credits > max_credits:
+        raise RuntimeError(f"点数超出安全上限：当前 Flow 报价需消耗 {credits} 点，超过设定上限 {max_credits} 点，已拦截未提交！")
+
+    req_id = f"kf_{project.project_id[-6:]}_{shot.shot_id}_{role}_{uuid.uuid4().hex[:6]}"
+    with tempfile.TemporaryDirectory() as tmp:
+        q_file = Path(tmp) / "quote.json"
+        p_file = Path(tmp) / "prompt.txt"
+        q_file.write_text(json.dumps(quote_obj, ensure_ascii=False), encoding="utf-8")
+        p_file.write_text(shot.keyframe_prompt_en, encoding="utf-8")
+
+        enq_args = [
+            "enqueue",
+            "--tab", active_tab,
+            "--prompt-file", str(p_file),
+            "--quote-file", str(q_file),
+            "--approve-credits", str(credits),
+            "--request-id", req_id,
+        ]
+        for fp in ref_files:
+            enq_args += ["--ingredient-file", str(fp.resolve())]
+        run_hualun_cli(enq_args, cdp_url=cdp_url)
+
+    # 4. Execute serial queue & retrieve verified downloaded PNG
+    work_res = run_hualun_cli(["work", "--timeout", "240", "--request-id", req_id], cdp_url=cdp_url, timeout=320)
+    downloaded = _extract_result_file(work_res)
+    if not downloaded:
+        raise RuntimeError(f"hualun-flow 未返回已下载图片文件，状态: {work_res}")
+
+    out_rel = f"edited_frames/{shot.shot_id}_edited_{role}{downloaded.suffix or '.png'}"
+    out_abs = project_dir / out_rel
+    out_abs.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(downloaded, out_abs)
+    return {"rel_path": out_rel, "credits": credits, "tab": active_tab, "request_id": req_id}
+
+
+def generate_shot_video_via_hualun(
+    project: ProjectData,
+    shot: ShotInfo,
+    project_dir: Path,
+    model: str = "Omni 1.2 Flash",
+    resolution: str = "360",
+    output_resolution: str = "720",
+    max_credits: int = 60,
+    own_media: bool = True,
+    use_pass1_only: bool = False,
+    tab: Optional[str] = None,
+    cdp_url: str = DEFAULT_CDP_URL,
+) -> dict[str, Any]:
+    """
+    Drive local logged-in Google Flow via `hualun-flow` using our strict v1.3 1:1 2-file In-Place Video Edit:
+      - Uploads ONLY `shot_XX_flow_input.mp4` (exact integer duration, 24fps, silent) + `shot_XX_edited_start.png`
+      - Reads live credit quote & enforces `credits <= max_credits`
+      - Downloads & ffmpeg-verifies the MP4 into `flow_outputs/shot_XX_flow.mp4`
+    """
+    if resolution not in ("360", "720"):
+        resolution = "360"
+    if output_resolution not in ("360", "720", "1080"):
+        output_resolution = resolution
+
+    src_vid_rel = shot.flow_input_clip_path if (shot.flow_input_clip_path and (project_dir / shot.flow_input_clip_path).exists()) else shot.clip_path
+    if not src_vid_rel or not (project_dir / src_vid_rel).exists():
+        raise FileNotFoundError(f"缺少镜头 {shot.shot_id} 的 Flow 输入视频片段")
+
+    active_tab = ensure_flow_project_tab(tab_override=tab, cdp_url=cdp_url)
+    aspect = project.assets.aspect_ratio if project.assets.aspect_ratio in ("16:9", "9:16") else "9:16"
+    dur_int = int(max(3, min(15, shot.flow_input_duration_sec or shot.recommended_flow_duration or round(shot.duration_sec))))
+
+    # 1. Configure Flow UI: Video -> Ingredients (Omni 1.2 Flash In-Place Edit)
+    run_hualun_cli(
+        [
+            "configure",
+            "--tab", active_tab,
+            "--kind", "video",
+            "--mode", "ingredients",
+            "--model", model,
+            "--aspect", aspect,
+            "--resolution", resolution,
+            "--duration", str(dur_int),
+            "--count", "1",
+        ],
+        cdp_url=cdp_url,
+    )
+
+    # 2. Strict 1:1 2-file upload: exact-integer flow_input.mp4 + edited_start.png
+    ref_files: List[Path] = [project_dir / src_vid_rel]
+    if shot.edited_start_frame_path and (project_dir / shot.edited_start_frame_path).exists():
+        ref_files.append(project_dir / shot.edited_start_frame_path)
+    elif project.assets.garment_front_path and (project_dir / project.assets.garment_front_path).exists():
+        ref_files.append(project_dir / project.assets.garment_front_path)
+
+    for fp in ref_files:
+        args = ["attach-file", "--tab", active_tab, "--slot", "ingredient", "--file", str(fp.resolve())]
+        if own_media:
+            args.append("--own-media")
+        run_hualun_cli(args, cdp_url=cdp_url)
+
+    # 3. Quote credits & enforce safety budget
+    quote_obj = run_hualun_cli(["quote", "--tab", active_tab], cdp_url=cdp_url)
+    credits = int(quote_obj.get("credits", 0)) if isinstance(quote_obj, dict) else 0
+    if credits > max_credits:
+        raise RuntimeError(f"点数超出安全上限：当前 Flow 报价需消耗 {credits} 点，超过设定上限 {max_credits} 点，已拦截未提交！")
+
+    prompt_to_use = (shot.flow_pass1_prompt_en if (use_pass1_only and shot.flow_pass1_prompt_en) else shot.flow_prompt_en)
+    req_id = f"vid_{project.project_id[-6:]}_{shot.shot_id}_{uuid.uuid4().hex[:6]}"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        q_file = Path(tmp) / "quote.json"
+        p_file = Path(tmp) / "prompt.txt"
+        q_file.write_text(json.dumps(quote_obj, ensure_ascii=False), encoding="utf-8")
+        p_file.write_text(prompt_to_use, encoding="utf-8")
+
+        enq_args = [
+            "enqueue",
+            "--tab", active_tab,
+            "--prompt-file", str(p_file),
+            "--quote-file", str(q_file),
+            "--approve-credits", str(credits),
+            "--request-id", req_id,
+            "--output-resolution", output_resolution,
+        ]
+        for fp in ref_files:
+            enq_args += ["--ingredient-file", str(fp.resolve())]
+        run_hualun_cli(enq_args, cdp_url=cdp_url)
+
+    # 4. Execute serial queue & wait for verified downloaded MP4
+    work_res = run_hualun_cli(["work", "--timeout", "360", "--request-id", req_id], cdp_url=cdp_url, timeout=450)
+    downloaded = _extract_result_file(work_res)
+    if not downloaded:
+        raise RuntimeError(f"hualun-flow 未返回已下载视频文件，状态: {work_res}")
+
+    out_rel = f"flow_outputs/{shot.shot_id}_flow.mp4"
+    out_abs = project_dir / out_rel
+    out_abs.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(downloaded, out_abs)
+    return {"rel_path": out_rel, "credits": credits, "tab": active_tab, "request_id": req_id}
