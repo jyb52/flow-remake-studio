@@ -194,7 +194,7 @@ def _run_cmd(args: dict[str, Any]) -> str:
         if cmd == "open":
             url = args["url"]
             blank_idx = next(
-                (i for i, pg in enumerate(pages) if re.match(r"^(chrome://newtab|edge://newtab|about:blank)", pg.url or "")),
+                (i for i, pg in enumerate(pages) if re.match(r"^(chrome://newtab|edge://newtab|about:blank|https://flow\.google\.com/?$)", pg.url or "")),
                 None,
             )
             if blank_idx is not None:
@@ -207,6 +207,13 @@ def _run_cmd(args: dict[str, Any]) -> str:
             if args.get("newProject"):
                 if not re.match(r"^https://flow\.google\.com/?$", page.url or ""):
                     raise Stop("不在 Flow 首页，没新建项目")
+                has_new_btn = page.evaluate(FIND_JS, {"role": "button", "name": "add 新建项目", "token": "cnt", "all": True})
+                if has_new_btn != 1:
+                    has_proj_tab = page.evaluate(FIND_JS, {"role": "tab", "name": "grid_view 项目", "token": "cnt", "all": True})
+                    if has_proj_tab == 1:
+                        tab_sel = _target(page, {"role": "tab", "name": "grid_view 项目"})
+                        page.click(tab_sel)
+                        page.wait_for_timeout(800)
                 sel = _target(page, {"role": "button", "name": "add 新建项目"})
                 page.click(sel)
                 page.wait_for_url(re.compile(r"/project/[0-9a-f-]{36}"), timeout=30000)

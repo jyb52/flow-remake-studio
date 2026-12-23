@@ -591,6 +591,7 @@ class HualunGenerateVideoRequest(BaseModel):
     max_credits: int = 60
     own_media: bool = True
     use_pass1_only: bool = False
+    two_pass: bool = False
     run_vlm_qa: bool = True
     tab: Optional[str] = None
 
@@ -647,6 +648,7 @@ def api_hualun_generate_video(project_id: str, shot_id: str, req: HualunGenerate
             max_credits=req.max_credits,
             own_media=req.own_media,
             use_pass1_only=req.use_pass1_only,
+            two_pass=req.two_pass,
             tab=req.tab,
         )
     except Exception as e:

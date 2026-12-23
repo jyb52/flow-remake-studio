@@ -152,6 +152,9 @@ def _compute_frame_features(video_path: Path, target_width: int = 224):
     flow_dy = np.zeros(n, dtype=np.float32)
     flow_zoom = np.zeros(n, dtype=np.float32)
     flow_mag = np.zeros(n, dtype=np.float32)
+    subject_mag = np.zeros(n, dtype=np.float32)
+    spatial_motion = np.zeros((n, 9), dtype=np.float32)
+    spatial_flow = np.zeros((n, 27), dtype=np.float32)
 
     h_s, w_s = frames_gray[0].shape[:2]
     yy, xx = np.mgrid[0:h_s, 0:w_s].astype(np.float32)
@@ -161,8 +164,19 @@ def _compute_frame_features(video_path: Path, target_width: int = 224):
     rnorm = np.sqrt(rx * rx + ry * ry) + 1e-5
     ux = rx / rnorm
     uy = ry / rnorm
-    # Mask outer 60% ring for zoom estimation (background reveals camera zoom better than center)
-    ring_mask = rnorm > (min(w_s, h_s) * 0.22)
+    # Mask outer ring for zoom estimation (background reveals camera zoom better than center)
+    ring_mask = rnorm > (min(w_s, h_s) * 0.24)
+    # Perimeter background mask excludes central standing-subject corridor so foreground arm/body motion
+    # never contaminates true camera pan/tilt/static classification
+    subject_box = (
+        (xx >= w_s * 0.22) & (xx <= w_s * 0.78)
+        & (yy >= h_s * 0.14) & (yy <= h_s * 0.94)
+    )
+    bg_mask = ~subject_box
+
+    # Precompute 3x3 spatial cell slices for body-pose / action-beat motion descriptors
+    y_edges = [0, h_s // 3, (2 * h_s) // 3, h_s]
+    x_edges = [0, w_s // 3, (2 * w_s) // 3, w_s]
 
     for i in range(1, n):
         # Histogram distance (0 = identical, 1 = completely different)
@@ -186,29 +200,58 @@ def _compute_frame_features(video_path: Path, target_width: int = 224):
         fy = flow[..., 1]
         mag = np.sqrt(fx * fx + fy * fy)
 
-        # Robust global camera translation estimate over textured/active pixels
-        # (prevents flat studio walls / sky from pulling median optical flow to 0)
-        active_mask = mag > 0.25
-        if int(np.sum(active_mask)) >= 40:
-            flow_dx[i] = float(np.median(fx[active_mask]))
-            flow_dy[i] = float(np.median(fy[active_mask]))
-            flow_mag[i] = float(np.median(mag[active_mask]))
+        # Separate textured background pixels from flat textureless walls/sky using spatial image gradient
+        # (unlike `mag > 0.25`, gradient masking keeps static textured backgrounds so static tripods read 0.0!)
+        gx = cv2.Sobel(frames_gray[i - 1], cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(frames_gray[i - 1], cv2.CV_32F, 0, 1, ksize=3)
+        textured = (gx * gx + gy * gy) > (18.0 * 18.0)
+
+        bg_tex = bg_mask & textured
+        if int(np.sum(bg_tex)) >= 40:
+            cam_mask = bg_tex
+        elif int(np.sum(textured)) >= 40:
+            cam_mask = textured
         else:
-            flow_dx[i] = float(np.median(fx))
-            flow_dy[i] = float(np.median(fy))
-            flow_mag[i] = float(np.median(mag))
+            cam_mask = np.ones_like(textured, dtype=bool)
+
+        flow_dx[i] = float(np.median(fx[cam_mask]))
+        flow_dy[i] = float(np.median(fy[cam_mask]))
+        flow_mag[i] = float(np.median(mag[cam_mask]))
 
         # Radial divergence after subtracting translation -> positive = push_in, negative = pull_out
         fx_res = fx - flow_dx[i]
         fy_res = fy - flow_dy[i]
         radial = fx_res * ux + fy_res * uy
-        zoom_mask = ring_mask & active_mask
+        zoom_mask = ring_mask & cam_mask
         if int(np.sum(zoom_mask)) >= 30:
             flow_zoom[i] = float(np.median(radial[zoom_mask]))
+        elif np.any(ring_mask & textured):
+            flow_zoom[i] = float(np.median(radial[ring_mask & textured]))
         elif np.any(ring_mask):
             flow_zoom[i] = float(np.median(radial[ring_mask]))
         else:
             flow_zoom[i] = 0.0
+
+        # Foreground / subject motion energy (residual flow inside central subject box after camera cancellation)
+        sub_res_mag = np.sqrt(fx_res[subject_box] ** 2 + fy_res[subject_box] ** 2)
+        subject_mag[i] = float(np.percentile(sub_res_mag, 75)) if sub_res_mag.size else float(np.mean(mag))
+
+        # 3x3 signed directional residual flow grid (fx_res, fy_res, mag_res) + unsigned magnitude grid:
+        # distinguishes arm-up vs arm-down, turn-left vs turn-right, step-forward vs step-back even on static tripods!
+        res_mag_full = np.sqrt(fx_res * fx_res + fy_res * fy_res)
+        cell_idx = 0
+        for r in range(3):
+            for c in range(3):
+                ys = slice(y_edges[r], y_edges[r + 1])
+                xs = slice(x_edges[c], x_edges[c + 1])
+                cell_m = mag[ys, xs]
+                spatial_motion[i, cell_idx] = float(np.mean(cell_m)) if cell_m.size else 0.0
+                if cell_m.size:
+                    base = cell_idx * 3
+                    spatial_flow[i, base] = float(np.mean(fx_res[ys, xs]))
+                    spatial_flow[i, base + 1] = float(np.mean(fy_res[ys, xs]))
+                    spatial_flow[i, base + 2] = float(np.mean(res_mag_full[ys, xs]))
+                cell_idx += 1
 
     # Multi-frame cross-boundary histogram distance to catch whip-pan / zoom-burst / dissolve transitions
     # where single-frame hist_diffs are smeared across 4-10 motion-blurred frames
@@ -229,6 +272,9 @@ def _compute_frame_features(video_path: Path, target_width: int = 224):
         "flow_dy": flow_dy,
         "flow_zoom": flow_zoom,
         "flow_mag": flow_mag,
+        "subject_mag": subject_mag,
+        "spatial_motion": spatial_motion,
+        "spatial_flow": spatial_flow,
     }
 
 

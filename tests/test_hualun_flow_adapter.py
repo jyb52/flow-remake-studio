@@ -129,8 +129,96 @@ def test_credit_budget_guard_and_endpoints() -> None:
             assert blocked, "Credit guard failed to block 120 > 20!"
 
 
+def test_two_pass_lock_and_multi_asset_binding() -> None:
+    """Verify Two-Pass 1:1 Ultra-Lock runs Pass 1 (FG + garment_back) -> Pass 2 (BG) and enforces combined credit cap."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pdir = Path(tmp)
+        for sub in ("shots", "assets", "edited_frames", "flow_outputs"):
+            (pdir / sub).mkdir()
+        fake_vid = pdir / "shots" / "shot_01_flow_input.mp4"
+        fake_vid.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+        fake_p1_out = pdir / "p1_dl.mp4"
+        fake_p1_out.write_bytes(b"\x00\x00\x00\x18ftypmp42PASS1")
+        fake_p2_out = pdir / "p2_dl.mp4"
+        fake_p2_out.write_bytes(b"\x00\x00\x00\x18ftypmp42PASS2")
+        img = np.full((160, 90, 3), 150, dtype=np.uint8)
+        cv2.imwrite(str(pdir / "edited_frames" / "shot_01_edited_start.png"), img)
+        cv2.imwrite(str(pdir / "assets" / "garment_back.jpg"), img)
+        cv2.imwrite(str(pdir / "assets" / "background.jpg"), img)
+
+        from app.models import ProjectData, ReplacementAssets, ShotInfo
+
+        proj = ProjectData(
+            project_id="proj_test_twopass",
+            name="TwoPassTest",
+            assets=ReplacementAssets(
+                garment_back_path="assets/garment_back.jpg",
+                background_image_path="assets/background.jpg",
+            ),
+            shots=[
+                ShotInfo(
+                    index=1,
+                    shot_id="shot_01",
+                    start_sec=0.0,
+                    end_sec=3.0,
+                    duration_sec=3.0,
+                    start_frame_idx=0,
+                    end_frame_idx=72,
+                    clip_path="shots/shot_01_flow_input.mp4",
+                    flow_input_clip_path="shots/shot_01_flow_input.mp4",
+                    flow_input_duration_sec=3,
+                    edited_start_frame_path="edited_frames/shot_01_edited_start.png",
+                    flow_prompt_en="Single pass prompt",
+                    flow_pass1_prompt_en="Pass 1 FG only prompt",
+                    flow_pass2_prompt_en="Pass 2 BG only prompt",
+                )
+            ],
+        )
+
+        work_calls = []
+        attach_calls = []
+
+        def fake_cli(args, **kwargs):
+            cmd = args[0]
+            if cmd == "attach-file":
+                attach_calls.append(Path(args[args.index("--file") + 1]).name)
+                return {"resource_name": Path(args[args.index("--file") + 1]).name}
+            if cmd == "quote":
+                return {"credits": 10, "model": "video-ingredient-locked", "selected": ["videocam 视频"], "fingerprint": "fp"}
+            if cmd == "work":
+                req_id = args[args.index("--request-id") + 1]
+                work_calls.append(req_id)
+                out_f = fake_p1_out if "_p1_" in req_id else fake_p2_out
+                return {"status": "complete", "file": str(out_f), "asset": f"asset_{len(work_calls)}"}
+            return {"ok": True}
+
+        with mock.patch.object(hfe, "ensure_flow_project_tab", return_value="p1"), \
+             mock.patch.object(hfe, "run_hualun_cli", side_effect=fake_cli):
+            res = hfe.generate_shot_video_via_hualun(
+                proj, proj.shots[0], pdir, resolution="360", output_resolution="360", max_credits=25, two_pass=True
+            )
+            assert res["two_pass"] is True
+            assert res["credits"] == 20
+            assert len(work_calls) == 2
+            assert any("garment_back.jpg" in n for n in attach_calls), f"Missing garment_back in Pass 1: {attach_calls}"
+            assert any("background.jpg" in n for n in attach_calls), f"Missing background in Pass 2: {attach_calls}"
+            assert (pdir / res["rel_path"]).read_bytes().endswith(b"PASS2")
+            assert (pdir / res["pass1_rel_path"]).read_bytes().endswith(b"PASS1")
+
+            # Verify combined credit budget guard blocks Pass 2 when max_credits=15 (10 + 10 > 15)
+            blocked_p2 = False
+            try:
+                hfe.generate_shot_video_via_hualun(
+                    proj, proj.shots[0], pdir, resolution="360", output_resolution="360", max_credits=15, two_pass=True
+                )
+            except RuntimeError as e:
+                blocked_p2 = "点数超出安全上限" in str(e)
+            assert blocked_p2, "Combined Two-Pass credit guard failed to block Pass 2!"
+
+
 if __name__ == "__main__":
     test_hualun_cli_protocol_with_mock_bridge()
     test_win_cdp_bridge_graceful_error_when_chrome_closed()
     test_credit_budget_guard_and_endpoints()
-    print("✅ ALL HUALUN-FLOW ADAPTER, WINDOWS CDP BRIDGE & CREDIT-GUARD TESTS PASSED!")
+    test_two_pass_lock_and_multi_asset_binding()
+    print("✅ ALL HUALUN-FLOW ADAPTER, WINDOWS CDP BRIDGE, TWO-PASS & CREDIT-GUARD TESTS PASSED!")

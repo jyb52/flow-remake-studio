@@ -3,6 +3,7 @@ __pycache__/
 *.pyc
 workspace_projects/
 vendor/hualun_hajimi_flow/state/
+vendor/hualun_hajimi_flow/outputs/
 tests/_tmp/
 tests/_tmp_api/
 tests/real_eval/

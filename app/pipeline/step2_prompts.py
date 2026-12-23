@@ -33,62 +33,101 @@ def build_prompts_for_shot(shot: ShotInfo, assets: ReplacementAssets, total_shot
 
     extra_note = f" Additional shot action note: {shot.shot_note_zh}." if shot.shot_note_zh.strip() else ""
 
+    has_custom_bg = bool(assets.background_image_path)
+    has_back_view = bool(assets.garment_back_path)
+
+    bg_kf_clause = (
+        f"Replace the entire background environment with ({assets.background_desc}), adapting the background's optical focal length, perspective scale, "
+        f"and realistic shallow depth-of-field lens bokeh to match the original shot framing (softly blur background architecture for medium/close-up shots — "
+        f"never paste a sharp unscaled wide background or distracting background portrait posters directly behind the subject's head, and keep storefront signage clean with zero garbled or mirrored text), "
+        f"with natural daylight direction, matching camera grain, and grounded shadows. "
+        if has_custom_bg
+        else (
+            "Preserve the original background environment, lighting direction, and camera perspective from Image 1, "
+            "while cleanly removing any corner watermarks, social-media platform logos, account IDs, or overlaid text seamlessly. "
+        )
+    )
+
     # Step 2: Nano Banana 3 / Nano Banana Pro keyframe edit prompt (strictly preserves framing & pose)
     shot.keyframe_prompt_en = (
-        f"Edit this exact reference keyframe ({shot.shot_id}_start.png) for a {cat_en}. "
-        f"STRICTLY preserve ONLY the human pose, body proportion, hand position, head angle, framing scale, and camera perspective of the original frame. "
-        f"DO NOT keep the original person's face, identity, or hair — 100% replace the person with the target model ({assets.model_desc}); "
-        f"dress the model in the exact target outfit/product from the garment reference ({assets.garment_desc}) — "
-        f"keep every fabric texture, stitch, silhouette, button count, collar lining, print, and label 100% faithful without altering logos or colors; "
-        f"replace the entire background environment with ({assets.background_desc}), adapting the background's optical focal length, perspective scale, "
-        f"and natural depth-of-field bokeh to match the original shot framing (never paste an unscaled wide background behind a close-up), "
-        f"with realistic natural lighting direction, matching smartphone grain, and grounded shadows. "
-        f"Photorealistic 4K commercial photography, crisp focus, natural skin texture, zero AI artifacts.{extra_note}"
+        f"Edit Image 1 ({shot.shot_id}_start.png) for a {cat_en}. "
+        f"STRICTLY preserve ONLY the human pose, limb angles, hand position, head angle, framing scale, and camera perspective of Image 1. "
+        f"DO NOT keep the original person's face, identity, or hair — transfer ONLY the target model's face, skin tone, hair, and natural head-to-body silhouette proportions ({assets.model_desc}), "
+        f"and DO NOT copy chokers, jewelry, or clothing from the model headshot unless they appear in the garment reference. "
+        f"Dress the model in the exact target outfit/product from the garment reference ({assets.garment_desc}) — "
+        f"keep every fabric texture, stitch, silhouette, button count, collar lining, print, footwear, and handheld prop/bag 100% faithful without altering logos or colors. "
+        f"{bg_kf_clause}"
+        f"Photorealistic 4K commercial lookbook photography, crisp subject focus, natural skin texture, zero AI artifacts.{extra_note}"
     )
 
     shot.keyframe_prompt_zh = (
         f"【Google Flow -> Nano Banana 3 / Pro 关键帧改图】\n"
-        f"输入参考图：@{shot.shot_id}_start.png + @新模特图 + @服装/商品图 + @新背景图\n"
-        f"指令要点：严格锁定原帧人物姿势、站位、景别与机位透视，彻底替换掉原片人脸（禁止保留原博主五官），换为「{assets.model_desc}」；"
-        f"换上「{assets.garment_desc}」（版型、面料纹理、领口/纽扣数量/格纹/图案 100% 还原不变形）；"
-        f"背景替换为「{assets.background_desc}」，并按当前景别（全景/中景/特写）自动匹配背景透视缩放与自然景深虚化，保持原背景真实光影与脚底阴影。"
+        f"输入参考图：@{shot.shot_id}_start.png + @新模特图 + @服装/商品图"
+        f"{' + @新背景图' if has_custom_bg else '（保留原片背景并自动去除角标水印）'}\n"
+        f"指令要点：严格锁定原帧人物姿势、站位、景别与机位透视，彻底替换掉原片人脸与发型（禁止保留原博主五官，也不串入模特头像自带的项圈/首饰），"
+        f"换为「{assets.model_desc}」并保持其真实身材比例；"
+        f"换上「{assets.garment_desc}」（版型、面料纹理、领口/纽扣数量/格纹/图案/鞋包配饰 100% 还原不变形）；"
+        + (
+            f"背景替换为「{assets.background_desc}」，并按当前景别（全景/中景/特写）自动匹配背景透视缩放、自然景深虚化与清洁招牌文字，保持真实光影与脚底阴影。"
+            if has_custom_bg
+            else "完整保留原片实景背景与光影，自动无痕清除源视频角标、平台 Logo 与文字水印。"
+        )
     )
 
     # Step 3: Strict 1:1 Surgical Video-Edit Prompts (Google Flow -> Omni Flash 1.2)
     # CRITICAL RULE from Omni 1.2 Flash Video Editing:
-    # 1. Keep edit prompts SHORT & SURGICAL ("Edit this video... Keep everything else the same") —
+    # 1. Keep edit prompts SHORT & SURGICAL ("Restyle/Edit this video... Keep everything else the same") —
     #    long creative descriptions make Omni invent new actions/camera paths instead of locking source pixels!
-    # 2. Upload ONLY 2 files: the exact-integer silent `shot_XX_flow_input.mp4` + `shot_XX_edited_start.png`
-    #    (do NOT attach 4-5 raw asset images simultaneously or Flow falls into loose R2V Ingredients mode!).
+    # 2. Upload ONLY 2 files (or 3 if garment_back is needed for a 180° spin):
+    #    the exact-integer silent `shot_XX_flow_input.mp4` + `shot_XX_edited_start.png` (+ optional garment_back).
     cam_en = shot.camera.motion_prompt_en
     cam_zh = shot.camera.motion_label_zh
     flow_in_name = f"{shot.shot_id}_flow_input.mp4" if shot.flow_input_clip_path else f"{shot.shot_id}.mp4"
-    back_tip = "（仅当该镜头有 180° 转身露背时，才额外附 1 张服装背面图）"
+    back_tip = "（已自动附带服装背面参考图以锁定转身背面细节）" if has_back_view else "（仅当该镜头有 180° 转身露背时，才额外附 1 张服装背面图）"
+    back_en = (
+        " Whenever the subject turns sideways or away from the camera, render the exact garment back design shown in the uploaded garment back reference image."
+        if has_back_view
+        else ""
+    )
+    prop_lock_en = (
+        " Keep all handheld props and worn accessories (handbag, backpack, sunglasses, jewelry, footwear) strictly continuous across every frame without disappearing or appearing mid-shot."
+    )
+    watermark_clean_en = (
+        " Cleanly remove any corner watermarks, platform logos, or text overlays from the original video while keeping the original background environment intact."
+        if not has_custom_bg
+        else ""
+    )
 
     if mode == "omni_v2v":
         # Single-Pass Concise Surgical Video Edit (best balance of speed + 1:1 lock)
+        target_scope = (
+            "exact model styling, outfit, footwear, accessories, lighting, and background environment"
+            if has_custom_bg
+            else "exact model styling, outfit, footwear, and accessories while keeping the original background environment"
+        )
         shot.flow_prompt_en = (
-            f"Edit this uploaded video ({flow_in_name}) in place: replace ONLY the person, clothing, and background "
-            f"to match the uploaded reference image ({shot.shot_id}_edited_start.png) exactly. "
-            f"Keep the exact garment details ({assets.garment_desc}) consistent on every frame. "
-            f"Do NOT invent new movements or re-time the clip — preserve the EXACT frame-by-frame body pose, "
-            f"limb positions, hand gestures, walking cadence, facial timing, camera trajectory, zoom speed, and framing "
-            f"of the original video in a single unbroken shot with zero added cuts. Keep everything else the same. "
+            f"Restyle this uploaded video ({flow_in_name}) in place to match the {target_scope} "
+            f"shown in the uploaded reference image ({shot.shot_id}_edited_start.png). "
+            f"Camera behavior: {cam_en}. "
+            f"Keep every garment detail, fabric drape, silhouette, and color 100% consistent on every frame with zero morphing or flickering.{back_en}{prop_lock_en}{watermark_clean_en} "
+            f"Do NOT invent new movements, extra gestures, or re-time the clip — preserve the EXACT frame-by-frame body posture, "
+            f"limb positions, hand gestures, walking cadence, camera trajectory, zoom scale, and framing of the original video "
+            f"in a single unbroken shot with zero added cuts. Keep everything else the same. "
             f"No dialogue, no background music."
         )
         # Two-Pass 1:1 Ultra-Lock Prompts (Pass 1 swaps foreground only -> original BG locks camera 99%;
         # Pass 2 swaps BG only inside the SAME Flow thread -> locked foreground keeps skeleton 99%!)
         shot.flow_pass1_prompt_en = (
-            f"Edit this uploaded video ({flow_in_name}) in place: replace ONLY the person and their outfit "
-            f"to match the model and exact garment shown in the uploaded reference image ({shot.shot_id}_edited_start.png). "
+            f"Restyle this uploaded video ({flow_in_name}) in place: update ONLY the model styling, outfit, footwear, and accessories "
+            f"to match the uploaded reference image ({shot.shot_id}_edited_start.png).{back_en}{prop_lock_en}{watermark_clean_en} "
             f"DO NOT change the original background at all — keep the exact original background, lighting perspective, "
-            f"camera trajectory, zoom speed, body pose, hand gestures, and frame-by-frame timing 100% identical to the input video. "
+            f"camera trajectory ({cam_en}), zoom speed, body posture, hand gestures, and frame-by-frame timing 100% identical to the input video. "
             f"Keep everything else the same. No dialogue, no background music."
         )
         shot.flow_pass2_prompt_en = (
-            f"Edit the previous video in place: replace ONLY the background with the uploaded background reference image "
-            f"matching the natural daylight, color temperature, focal-length bokeh, and ground shadows shown in {shot.shot_id}_edited_start.png. "
-            f"Keep the person, face, outfit details, exact frame-by-frame body pose, hand gestures, timing, and camera trajectory 100% identical. "
+            f"Restyle this uploaded Pass 1 video in place: replace ONLY the background with the uploaded background reference image "
+            f"matching the natural daylight, color temperature, focal-length bokeh, clean signage, and grounded shadows shown in {shot.shot_id}_edited_start.png. "
+            f"Keep the model, face, outfit details, handheld props, exact frame-by-frame body posture, hand gestures, timing, and camera trajectory ({cam_en}) 100% identical. "
             f"Keep everything else the same. No dialogue, no background music."
         )
         mode_hint_zh = (

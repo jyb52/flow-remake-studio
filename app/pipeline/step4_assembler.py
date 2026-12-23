@@ -38,11 +38,15 @@ def _cover_resize(frame: np.ndarray, target_w: int, target_h: int) -> np.ndarray
     return resized[y0:y0 + target_h, x0:x0 + target_w]
 
 
-def _compute_frames_flow_matrix(frames: List[np.ndarray], target_width: int = 160) -> Tuple[np.ndarray, int]:
-    """Compute dense optical flow `(dx, dy, zoom, mag)` per frame directly from an in-memory BGR frame list."""
+def _compute_frames_flow_matrix(frames: List[np.ndarray], target_width: int = 160) -> Tuple[np.ndarray, np.ndarray, int]:
+    """
+    Compute per-frame:
+      - `cam_mat` (N, 4): true background camera flow `(dx, dy, zoom, mag)` using textured perimeter pixels
+      - `spatial_flow` (N, 27): 3x3 signed directional residual body-motion grid `(fx_res, fy_res, mag_res)`
+    """
     n = len(frames)
     if n < 2:
-        return np.zeros((max(1, n), 4), dtype=np.float32), target_width
+        return np.zeros((max(1, n), 4), dtype=np.float32), np.zeros((max(1, n), 27), dtype=np.float32), target_width
 
     h0, w0 = frames[0].shape[:2]
     scale = target_width / float(w0)
@@ -58,9 +62,16 @@ def _compute_frames_flow_matrix(frames: List[np.ndarray], target_width: int = 16
     rnorm = np.sqrt(rx * rx + ry * ry) + 1e-5
     ux = rx / rnorm
     uy = ry / rnorm
-    ring_mask = rnorm > (min(target_width, new_h) * 0.22)
+    ring_mask = rnorm > (min(target_width, new_h) * 0.24)
+    bg_mask = ~(
+        (xx >= target_width * 0.22) & (xx <= target_width * 0.78)
+        & (yy >= new_h * 0.14) & (yy <= new_h * 0.94)
+    )
+    y_edges = [0, new_h // 3, (2 * new_h) // 3, new_h]
+    x_edges = [0, target_width // 3, (2 * target_width) // 3, target_width]
 
-    mat = np.zeros((n, 4), dtype=np.float32)
+    cam_mat = np.zeros((n, 4), dtype=np.float32)
+    spatial_flow = np.zeros((n, 27), dtype=np.float32)
     for i in range(1, n):
         flow = cv2.calcOpticalFlowFarneback(
             grays[i - 1], grays[i], None,
@@ -68,26 +79,50 @@ def _compute_frames_flow_matrix(frames: List[np.ndarray], target_width: int = 16
         )
         fx, fy = flow[..., 0], flow[..., 1]
         mag = np.sqrt(fx * fx + fy * fy)
-        active = mag > 0.25
-        if int(np.sum(active)) >= 30:
-            dx_v = float(np.median(fx[active]))
-            dy_v = float(np.median(fy[active]))
-            mag_v = float(np.median(mag[active]))
-        else:
-            dx_v = float(np.median(fx))
-            dy_v = float(np.median(fy))
-            mag_v = float(np.median(mag))
 
-        radial = (fx - dx_v) * ux + (fy - dy_v) * uy
-        zmask = ring_mask & active
+        gx = cv2.Sobel(grays[i - 1], cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(grays[i - 1], cv2.CV_32F, 0, 1, ksize=3)
+        textured = (gx * gx + gy * gy) > (18.0 * 18.0)
+
+        bg_tex = bg_mask & textured
+        if int(np.sum(bg_tex)) >= 30:
+            cam_mask = bg_tex
+        elif int(np.sum(textured)) >= 30:
+            cam_mask = textured
+        else:
+            cam_mask = np.ones_like(textured, dtype=bool)
+
+        dx_v = float(np.median(fx[cam_mask]))
+        dy_v = float(np.median(fy[cam_mask]))
+        mag_v = float(np.median(mag[cam_mask]))
+
+        fx_res = fx - dx_v
+        fy_res = fy - dy_v
+        radial = fx_res * ux + fy_res * uy
+        zmask = ring_mask & cam_mask
         if int(np.sum(zmask)) >= 25:
             z_v = float(np.median(radial[zmask]))
+        elif np.any(ring_mask & textured):
+            z_v = float(np.median(radial[ring_mask & textured]))
         elif np.any(ring_mask):
             z_v = float(np.median(radial[ring_mask]))
         else:
             z_v = 0.0
-        mat[i] = (dx_v, dy_v, z_v, mag_v)
-    return mat, target_width
+        cam_mat[i] = (dx_v, dy_v, z_v, mag_v)
+
+        res_mag_full = np.sqrt(fx_res * fx_res + fy_res * fy_res)
+        cell_idx = 0
+        for r in range(3):
+            for c in range(3):
+                ys = slice(y_edges[r], y_edges[r + 1])
+                xs = slice(x_edges[c], x_edges[c + 1])
+                if fx_res[ys, xs].size:
+                    base = cell_idx * 3
+                    spatial_flow[i, base] = float(np.mean(fx_res[ys, xs]))
+                    spatial_flow[i, base + 1] = float(np.mean(fy_res[ys, xs]))
+                    spatial_flow[i, base + 2] = float(np.mean(res_mag_full[ys, xs]))
+                cell_idx += 1
+    return cam_mat, spatial_flow, target_width
 
 
 def _compute_dtw_frame_map(orig_mat: np.ndarray, gen_mat: np.ndarray) -> np.ndarray:
@@ -101,9 +136,22 @@ def _compute_dtw_frame_map(orig_mat: np.ndarray, gen_mat: np.ndarray) -> np.ndar
     if n < 3 or m < 3:
         return np.linspace(0.0, max(0, m - 1), n, dtype=np.float32)
 
-    # Normalize features gently (floor std so flat static shots don't amplify sensor noise)
+    # Normalize features gently (floor std so flat static shots don't amplify sensor noise).
+    # Supports 4-ch camera flow, 13-ch magnitude spatial flow, and 31-ch signed directional spatial flow!
     def _norm(mat: np.ndarray) -> np.ndarray:
-        w = np.array([1.0, 1.0, 2.5, 1.2], dtype=np.float32)
+        d = mat.shape[1]
+        if d == 31:
+            # 4 camera channels + 9x3 signed (fx_res, fy_res, mag_res) cells; center body weighted slightly higher
+            cam_w = [1.2, 1.2, 2.5, 1.0]
+            cell_scales = [0.65, 0.75, 0.65, 0.80, 1.00, 0.80, 0.70, 0.80, 0.70]
+            sp_w: List[float] = []
+            for cs in cell_scales:
+                sp_w.extend([cs * 0.90, cs * 0.90, cs * 0.70])
+            w = np.array(cam_w + sp_w, dtype=np.float32)
+        elif d == 13:
+            w = np.array([1.0, 1.0, 2.5, 1.0, 0.75, 0.75, 0.75, 0.85, 0.95, 0.85, 0.75, 0.75, 0.75], dtype=np.float32)
+        else:
+            w = np.array([1.0, 1.0, 2.5, 1.2], dtype=np.float32)[:d]
         weighted = mat * w
         mean = np.mean(weighted, axis=0, keepdims=True)
         std = np.std(weighted, axis=0, keepdims=True) + 0.25
@@ -211,7 +259,7 @@ def _lock_camera_trajectory_frames(
     if n < 4 or len(orig_mat) < 4:
         return aligned_frames
 
-    gen_mat, gw = _compute_frames_flow_matrix(aligned_frames, target_width=feat_w)
+    gen_mat, _gen_sp, gw = _compute_frames_flow_matrix(aligned_frames, target_width=feat_w)
     # Resample original optical flow matrix to exact length n
     xs_old = np.linspace(0.0, 1.0, len(orig_mat))
     xs_new = np.linspace(0.0, 1.0, n)
@@ -223,14 +271,21 @@ def _lock_camera_trajectory_frames(
     gen_dy = gen_mat[:, 1] / float(gw)
     gen_zm = gen_mat[:, 2] / float(gw)
 
+    # If both original and generated background cameras are genuinely static tripod shots,
+    # skip affine warping completely so we NEVER introduce unnecessary overscan zoom or crop boots/headroom!
+    orig_cam_rms = float(np.sqrt(np.mean(orig_dx ** 2 + orig_dy ** 2 + orig_zm ** 2)))
+    gen_cam_rms = float(np.sqrt(np.mean(gen_dx ** 2 + gen_dy ** 2 + gen_zm ** 2)))
+    if orig_cam_rms < 0.0020 and gen_cam_rms < 0.0025:
+        return aligned_frames
+
     # Residual image-space shift needed to match original optical flow
     err_dx = orig_dx - gen_dx
     err_dy = orig_dy - gen_dy
     err_zm = orig_zm - gen_zm
 
     rms_err = float(np.sqrt(np.mean(err_dx ** 2 + err_dy ** 2 + err_zm ** 2)))
-    if rms_err < 0.0012:
-        # Already tightly locked — skip resampling to preserve maximum native sharpness
+    if rms_err < 0.0022:
+        # Already tightly locked — skip resampling to preserve maximum native sharpness & full framing
         return aligned_frames
 
     # Leaky integration keeps camera path accurate without unbounded random-walk drift
@@ -249,9 +304,9 @@ def _lock_camera_trajectory_frames(
         cum_ty = np.convolve(np.pad(cum_ty, (2, 2), mode="edge"), ker, mode="valid")
         cum_zm = np.convolve(np.pad(cum_zm, (2, 2), mode="edge"), ker, mode="valid")
 
-    cum_tx = np.clip(cum_tx - float(np.mean(cum_tx)), -0.045, 0.045)
-    cum_ty = np.clip(cum_ty - float(np.mean(cum_ty)), -0.045, 0.045)
-    cum_zm = np.clip(cum_zm - float(np.min(cum_zm)), 0.0, 0.08)
+    cum_tx = np.clip(cum_tx - float(np.mean(cum_tx)), -0.035, 0.035)
+    cum_ty = np.clip(cum_ty - float(np.mean(cum_ty)), -0.035, 0.035)
+    cum_zm = np.clip(cum_zm - float(np.min(cum_zm)), 0.0, 0.06)
 
     max_shift = float(max(np.max(np.abs(cum_tx)), np.max(np.abs(cum_ty))))
     base_overscan = 1.0 + max_shift * 2.15  # guarantees zero black borders
@@ -341,8 +396,10 @@ def _load_aligned_frames(
             [orig_feats["flow_dx"], orig_feats["flow_dy"], orig_feats["flow_zoom"], orig_feats["flow_mag"]],
             axis=1,
         )
-        gen_mat, _ = _compute_frames_flow_matrix(raw, target_width=160)
-        dtw_map = _compute_dtw_frame_map(orig_mat, gen_mat)
+        orig_dtw_feat = np.concatenate([orig_mat, orig_feats["spatial_flow"]], axis=1)
+        gen_mat, gen_sp, _ = _compute_frames_flow_matrix(raw, target_width=160)
+        gen_dtw_feat = np.concatenate([gen_mat, gen_sp], axis=1)
+        dtw_map = _compute_dtw_frame_map(orig_dtw_feat, gen_dtw_feat)
         # Resample DTW map from len(orig_mat) -> exact target_frames
         xs_old = np.linspace(0.0, 1.0, len(dtw_map))
         xs_new = np.linspace(0.0, 1.0, target_frames)

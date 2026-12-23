@@ -192,6 +192,45 @@ def _extract_result_file(work_res: Any) -> Optional[Path]:
     return None
 
 
+def _stage_unique_upload(project_dir: Path, fp: Path, tag: str) -> Path:
+    """Copy a local asset with a unique run tag so repeated uploads in the same Flow project never collide."""
+    stage_dir = project_dir / "_flow_uploads"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    staged = stage_dir / f"{tag}_{fp.name}"
+    shutil.copy2(fp, staged)
+    return staged
+
+
+def _attach_and_select_ingredients(
+    active_tab: str,
+    files: List[Path],
+    project_dir: Path,
+    tag: str,
+    own_media: bool = True,
+    cdp_url: str = DEFAULT_CDP_URL,
+) -> List[Path]:
+    """Clear leftover chips, then upload + select each ingredient file into the Flow prompt box."""
+    run_hualun_cli(["clear-ingredients", "--tab", active_tab], cdp_url=cdp_url)
+    staged_files: List[Path] = []
+    for idx, fp in enumerate(files):
+        staged = _stage_unique_upload(project_dir, fp, f"{tag}_{idx + 1}")
+        args = ["attach-file", "--tab", active_tab, "--slot", "ingredient", "--file", str(staged.resolve())]
+        if own_media:
+            args.append("--own-media")
+        up_res = run_hualun_cli(args, cdp_url=cdp_url)
+        res_name = (
+            up_res.get("resource_name")
+            if isinstance(up_res, dict) and up_res.get("resource_name")
+            else (staged.stem if staged.suffix.lower() in (".mp4", ".mov") else staged.name)
+        )
+        run_hualun_cli(
+            ["select-uploaded", "--tab", active_tab, "--slot", "ingredient", "--filename", res_name],
+            cdp_url=cdp_url,
+        )
+        staged_files.append(staged)
+    return staged_files
+
+
 def edit_keyframe_via_hualun(
     project: ProjectData,
     shot: ShotInfo,
@@ -200,12 +239,15 @@ def edit_keyframe_via_hualun(
     model: str = "Nano Banana 3",
     max_credits: int = 20,
     own_media: bool = True,
+    cross_shot_anchor: bool = True,
     tab: Optional[str] = None,
     cdp_url: str = DEFAULT_CDP_URL,
 ) -> dict[str, Any]:
     """
     Drive local logged-in Google Flow via `hualun-flow` to edit `shot_XX_start.png` using Nano Banana,
-    verifying credits against `max_credits` before submission and saving the downloaded PNG.
+    verifying credits against `max_credits` before submission and saving the downloaded 2K image.
+    Supports cross-shot visual continuity anchor (Shot 2+ inherits Shot 1's edited keyframe lighting & identity)
+    and optional garment back/detail references within Flow's 4-ingredient slot cap.
     """
     role = "end" if frame_role == "end" else "start"
     src_rel = shot.end_frame_path if role == "end" else shot.start_frame_path
@@ -215,24 +257,63 @@ def edit_keyframe_via_hualun(
     active_tab = ensure_flow_project_tab(tab_override=tab, cdp_url=cdp_url)
     aspect = project.assets.aspect_ratio if project.assets.aspect_ratio in ("16:9", "9:16", "4:3", "1:1", "3:4") else "9:16"
 
-    # 1. Configure Flow UI for Image mode
+    # 1. Clear leftover chips BEFORE configure (a leftover video chip hides model dropdown & duration slider)
+    run_hualun_cli(["clear-ingredients", "--tab", active_tab], cdp_url=cdp_url)
     run_hualun_cli(
         ["configure", "--tab", active_tab, "--kind", "image", "--model", model, "--aspect", aspect, "--count", "1"],
         cdp_url=cdp_url,
     )
 
-    # 2. Attach reference images: original keyframe + model + garment + background
-    ref_files: List[Path] = [project_dir / src_rel]
-    for attr in ("model_image_path", "garment_front_path", "background_image_path"):
-        rel = getattr(project.assets, attr, None)
-        if rel and (project_dir / rel).exists():
-            ref_files.append(project_dir / rel)
+    # 2. Attach reference images (strictly <= 4 slots in Flow):
+    #    Image 1: original shot keyframe (pose & framing lock)
+    #    Image 2: for Shot 2+, prefer Shot 1's edited anchor (cross-shot identity + lighting lock) if enabled,
+    #             otherwise target model headshot
+    #    Image 3: target garment front (or garment back when editing an end/turn frame if provided)
+    #    Image 4: target background (or product_detail / garment_back when keeping original background)
+    raw_refs: List[Path] = [project_dir / src_rel]
+    prev_anchor = (
+        next(
+            (s.edited_start_frame_path for s in project.shots if s.index < shot.index and s.edited_start_frame_path),
+            None,
+        )
+        if cross_shot_anchor
+        else None
+    )
+    if prev_anchor and (project_dir / prev_anchor).exists():
+        raw_refs.append(project_dir / prev_anchor)
+    elif project.assets.model_image_path and (project_dir / project.assets.model_image_path).exists():
+        raw_refs.append(project_dir / project.assets.model_image_path)
 
-    for fp in ref_files:
-        args = ["attach-file", "--tab", active_tab, "--slot", "ingredient", "--file", str(fp.resolve())]
-        if own_media:
-            args.append("--own-media")
-        run_hualun_cli(args, cdp_url=cdp_url)
+    primary_garment = (
+        project.assets.garment_back_path
+        if (role == "end" and project.assets.garment_back_path and (project_dir / project.assets.garment_back_path).exists())
+        else project.assets.garment_front_path
+    )
+    if primary_garment and (project_dir / primary_garment).exists():
+        raw_refs.append(project_dir / primary_garment)
+
+    if project.assets.background_image_path and (project_dir / project.assets.background_image_path).exists():
+        raw_refs.append(project_dir / project.assets.background_image_path)
+    elif len(raw_refs) < 4:
+        for extra_attr in ("product_detail_path", "garment_back_path", "model_image_path"):
+            rel = getattr(project.assets, extra_attr, None)
+            if rel and (project_dir / rel).exists():
+                cand = project_dir / rel
+                if cand not in raw_refs:
+                    raw_refs.append(cand)
+                    if len(raw_refs) >= 4:
+                        break
+    raw_refs = raw_refs[:4]
+
+    req_id = f"kf_{project.project_id[-6:]}_{shot.shot_id}_{role}_{uuid.uuid4().hex[:6]}"
+    ref_files = _attach_and_select_ingredients(
+        active_tab=active_tab,
+        files=raw_refs,
+        project_dir=project_dir,
+        tag=req_id,
+        own_media=own_media,
+        cdp_url=cdp_url,
+    )
 
     # 3. Quote credits & enforce safety budget
     quote_obj = run_hualun_cli(["quote", "--tab", active_tab], cdp_url=cdp_url)
@@ -240,12 +321,15 @@ def edit_keyframe_via_hualun(
     if credits > max_credits:
         raise RuntimeError(f"点数超出安全上限：当前 Flow 报价需消耗 {credits} 点，超过设定上限 {max_credits} 点，已拦截未提交！")
 
-    req_id = f"kf_{project.project_id[-6:]}_{shot.shot_id}_{role}_{uuid.uuid4().hex[:6]}"
+    prompt_text = shot.keyframe_prompt_en
+    if prev_anchor and (project_dir / prev_anchor).exists():
+        prompt_text += " Match the exact lighting temperature, skin tone, outfit shade, and camera look of Image 2 for seamless cross-shot continuity."
+
     with tempfile.TemporaryDirectory() as tmp:
         q_file = Path(tmp) / "quote.json"
         p_file = Path(tmp) / "prompt.txt"
         q_file.write_text(json.dumps(quote_obj, ensure_ascii=False), encoding="utf-8")
-        p_file.write_text(shot.keyframe_prompt_en, encoding="utf-8")
+        p_file.write_text(prompt_text, encoding="utf-8")
 
         enq_args = [
             "enqueue",
@@ -259,7 +343,7 @@ def edit_keyframe_via_hualun(
             enq_args += ["--ingredient-file", str(fp.resolve())]
         run_hualun_cli(enq_args, cdp_url=cdp_url)
 
-    # 4. Execute serial queue & retrieve verified downloaded PNG
+    # 4. Execute serial queue & retrieve verified downloaded 2K image
     work_res = run_hualun_cli(["work", "--timeout", "240", "--request-id", req_id], cdp_url=cdp_url, timeout=320)
     downloaded = _extract_result_file(work_res)
     if not downloaded:
@@ -269,42 +353,33 @@ def edit_keyframe_via_hualun(
     out_abs = project_dir / out_rel
     out_abs.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(downloaded, out_abs)
-    return {"rel_path": out_rel, "credits": credits, "tab": active_tab, "request_id": req_id}
+    return {
+        "rel_path": out_rel,
+        "credits": credits,
+        "tab": active_tab,
+        "request_id": req_id,
+        "asset_id": work_res.get("asset") if isinstance(work_res, dict) else None,
+    }
 
 
-def generate_shot_video_via_hualun(
-    project: ProjectData,
-    shot: ShotInfo,
+def _submit_single_video_edit_pass(
+    *,
+    active_tab: str,
     project_dir: Path,
-    model: str = "Omni 1.2 Flash",
-    resolution: str = "360",
-    output_resolution: str = "720",
-    max_credits: int = 60,
-    own_media: bool = True,
-    use_pass1_only: bool = False,
-    tab: Optional[str] = None,
-    cdp_url: str = DEFAULT_CDP_URL,
+    raw_refs: List[Path],
+    prompt_text: str,
+    req_id: str,
+    model: str,
+    aspect: str,
+    resolution: str,
+    output_resolution: str,
+    dur_int: int,
+    max_credits: int,
+    own_media: bool,
+    cdp_url: str,
 ) -> dict[str, Any]:
-    """
-    Drive local logged-in Google Flow via `hualun-flow` using our strict v1.3 1:1 2-file In-Place Video Edit:
-      - Uploads ONLY `shot_XX_flow_input.mp4` (exact integer duration, 24fps, silent) + `shot_XX_edited_start.png`
-      - Reads live credit quote & enforces `credits <= max_credits`
-      - Downloads & ffmpeg-verifies the MP4 into `flow_outputs/shot_XX_flow.mp4`
-    """
-    if resolution not in ("360", "720"):
-        resolution = "360"
-    if output_resolution not in ("360", "720", "1080"):
-        output_resolution = resolution
-
-    src_vid_rel = shot.flow_input_clip_path if (shot.flow_input_clip_path and (project_dir / shot.flow_input_clip_path).exists()) else shot.clip_path
-    if not src_vid_rel or not (project_dir / src_vid_rel).exists():
-        raise FileNotFoundError(f"缺少镜头 {shot.shot_id} 的 Flow 输入视频片段")
-
-    active_tab = ensure_flow_project_tab(tab_override=tab, cdp_url=cdp_url)
-    aspect = project.assets.aspect_ratio if project.assets.aspect_ratio in ("16:9", "9:16") else "9:16"
-    dur_int = int(max(3, min(15, shot.flow_input_duration_sec or shot.recommended_flow_duration or round(shot.duration_sec))))
-
-    # 1. Configure Flow UI: Video -> Ingredients (Omni 1.2 Flash In-Place Edit)
+    """Execute one credit-guarded Omni 1.2 Flash in-place video-edit pass and return downloaded path + credits."""
+    run_hualun_cli(["clear-ingredients", "--tab", active_tab], cdp_url=cdp_url)
     run_hualun_cli(
         [
             "configure",
@@ -319,34 +394,24 @@ def generate_shot_video_via_hualun(
         ],
         cdp_url=cdp_url,
     )
-
-    # 2. Strict 1:1 2-file upload: exact-integer flow_input.mp4 + edited_start.png
-    ref_files: List[Path] = [project_dir / src_vid_rel]
-    if shot.edited_start_frame_path and (project_dir / shot.edited_start_frame_path).exists():
-        ref_files.append(project_dir / shot.edited_start_frame_path)
-    elif project.assets.garment_front_path and (project_dir / project.assets.garment_front_path).exists():
-        ref_files.append(project_dir / project.assets.garment_front_path)
-
-    for fp in ref_files:
-        args = ["attach-file", "--tab", active_tab, "--slot", "ingredient", "--file", str(fp.resolve())]
-        if own_media:
-            args.append("--own-media")
-        run_hualun_cli(args, cdp_url=cdp_url)
-
-    # 3. Quote credits & enforce safety budget
+    ref_files = _attach_and_select_ingredients(
+        active_tab=active_tab,
+        files=raw_refs[:4],
+        project_dir=project_dir,
+        tag=req_id,
+        own_media=own_media,
+        cdp_url=cdp_url,
+    )
     quote_obj = run_hualun_cli(["quote", "--tab", active_tab], cdp_url=cdp_url)
     credits = int(quote_obj.get("credits", 0)) if isinstance(quote_obj, dict) else 0
     if credits > max_credits:
         raise RuntimeError(f"点数超出安全上限：当前 Flow 报价需消耗 {credits} 点，超过设定上限 {max_credits} 点，已拦截未提交！")
 
-    prompt_to_use = (shot.flow_pass1_prompt_en if (use_pass1_only and shot.flow_pass1_prompt_en) else shot.flow_prompt_en)
-    req_id = f"vid_{project.project_id[-6:]}_{shot.shot_id}_{uuid.uuid4().hex[:6]}"
-
     with tempfile.TemporaryDirectory() as tmp:
         q_file = Path(tmp) / "quote.json"
         p_file = Path(tmp) / "prompt.txt"
         q_file.write_text(json.dumps(quote_obj, ensure_ascii=False), encoding="utf-8")
-        p_file.write_text(prompt_to_use, encoding="utf-8")
+        p_file.write_text(prompt_text, encoding="utf-8")
 
         enq_args = [
             "enqueue",
@@ -361,14 +426,172 @@ def generate_shot_video_via_hualun(
             enq_args += ["--ingredient-file", str(fp.resolve())]
         run_hualun_cli(enq_args, cdp_url=cdp_url)
 
-    # 4. Execute serial queue & wait for verified downloaded MP4
     work_res = run_hualun_cli(["work", "--timeout", "360", "--request-id", req_id], cdp_url=cdp_url, timeout=450)
     downloaded = _extract_result_file(work_res)
     if not downloaded:
         raise RuntimeError(f"hualun-flow 未返回已下载视频文件，状态: {work_res}")
+    return {
+        "downloaded": downloaded,
+        "credits": credits,
+        "request_id": req_id,
+        "asset_id": work_res.get("asset") if isinstance(work_res, dict) else None,
+    }
 
+
+def generate_shot_video_via_hualun(
+    project: ProjectData,
+    shot: ShotInfo,
+    project_dir: Path,
+    model: str = "Omni 1.2 Flash",
+    resolution: str = "360",
+    output_resolution: str = "720",
+    max_credits: int = 60,
+    own_media: bool = True,
+    use_pass1_only: bool = False,
+    two_pass: bool = False,
+    tab: Optional[str] = None,
+    cdp_url: str = DEFAULT_CDP_URL,
+) -> dict[str, Any]:
+    """
+    Drive local logged-in Google Flow via `hualun-flow` using strict 1:1 In-Place Video Editing:
+      - Single-pass (default): Uploads `shot_XX_flow_input.mp4` + `shot_XX_edited_start` (+ optional `garment_back` for 180° turns).
+      - Two-pass (`two_pass=True`, when custom background is set):
+          Pass 1: swaps model + outfit ONLY while keeping original background rigid (99% camera & pose lock).
+          Pass 2: feeds Pass 1 output + background image + edited start frame to swap background ONLY (99% skeleton lock).
+      - Strictly enforces total `credits <= max_credits` across all passes before submitting!
+    """
+    if resolution not in ("360", "720"):
+        resolution = "360"
+    if output_resolution not in ("360", "720", "1080"):
+        output_resolution = resolution
+
+    src_vid_rel = shot.flow_input_clip_path if (shot.flow_input_clip_path and (project_dir / shot.flow_input_clip_path).exists()) else shot.clip_path
+    if not src_vid_rel or not (project_dir / src_vid_rel).exists():
+        raise FileNotFoundError(f"缺少镜头 {shot.shot_id} 的 Flow 输入视频片段")
+
+    active_tab = ensure_flow_project_tab(tab_override=tab, cdp_url=cdp_url)
+    aspect = project.assets.aspect_ratio if project.assets.aspect_ratio in ("16:9", "9:16") else "9:16"
+    dur_int = int(max(3, min(15, shot.flow_input_duration_sec or shot.recommended_flow_duration or round(shot.duration_sec))))
+
+    anchor_path: Optional[Path] = None
+    if shot.edited_start_frame_path and (project_dir / shot.edited_start_frame_path).exists():
+        anchor_path = project_dir / shot.edited_start_frame_path
+    elif project.assets.garment_front_path and (project_dir / project.assets.garment_front_path).exists():
+        anchor_path = project_dir / project.assets.garment_front_path
+
+    garment_back_path: Optional[Path] = (
+        project_dir / project.assets.garment_back_path
+        if (project.assets.garment_back_path and (project_dir / project.assets.garment_back_path).exists())
+        else None
+    )
+    bg_path: Optional[Path] = (
+        project_dir / project.assets.background_image_path
+        if (project.assets.background_image_path and (project_dir / project.assets.background_image_path).exists())
+        else None
+    )
+
+    # Full Two-Pass 1:1 Ultra-Lock (only needed when replacing background!)
+    if two_pass and bg_path is not None:
+        pass1_refs: List[Path] = [project_dir / src_vid_rel]
+        if anchor_path:
+            pass1_refs.append(anchor_path)
+        if garment_back_path:
+            pass1_refs.append(garment_back_path)
+
+        p1_prompt = shot.flow_pass1_prompt_en or shot.flow_prompt_en
+        p1_req_id = f"vid_{project.project_id[-6:]}_{shot.shot_id}_p1_{uuid.uuid4().hex[:6]}"
+        p1_res = _submit_single_video_edit_pass(
+            active_tab=active_tab,
+            project_dir=project_dir,
+            raw_refs=pass1_refs,
+            prompt_text=p1_prompt,
+            req_id=p1_req_id,
+            model=model,
+            aspect=aspect,
+            resolution=resolution,
+            output_resolution=resolution,  # Pass 1 intermediate matches draft res to feed Pass 2 fast
+            dur_int=dur_int,
+            max_credits=max_credits,
+            own_media=own_media,
+            cdp_url=cdp_url,
+        )
+        p1_rel = f"flow_outputs/{shot.shot_id}_pass1.mp4"
+        p1_abs = project_dir / p1_rel
+        p1_abs.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(p1_res["downloaded"], p1_abs)
+
+        remaining_credits = max(0, max_credits - int(p1_res["credits"]))
+        pass2_refs: List[Path] = [p1_abs, bg_path]
+        if anchor_path:
+            pass2_refs.append(anchor_path)
+        p2_prompt = shot.flow_pass2_prompt_en or shot.flow_prompt_en
+        p2_req_id = f"vid_{project.project_id[-6:]}_{shot.shot_id}_p2_{uuid.uuid4().hex[:6]}"
+        p2_res = _submit_single_video_edit_pass(
+            active_tab=active_tab,
+            project_dir=project_dir,
+            raw_refs=pass2_refs,
+            prompt_text=p2_prompt,
+            req_id=p2_req_id,
+            model=model,
+            aspect=aspect,
+            resolution=resolution,
+            output_resolution=output_resolution,
+            dur_int=dur_int,
+            max_credits=remaining_credits,
+            own_media=own_media,
+            cdp_url=cdp_url,
+        )
+        out_rel = f"flow_outputs/{shot.shot_id}_flow.mp4"
+        out_abs = project_dir / out_rel
+        shutil.copy2(p2_res["downloaded"], out_abs)
+        return {
+            "rel_path": out_rel,
+            "pass1_rel_path": p1_rel,
+            "credits": int(p1_res["credits"]) + int(p2_res["credits"]),
+            "two_pass": True,
+            "tab": active_tab,
+            "request_id": p2_req_id,
+            "asset_id": p2_res.get("asset_id"),
+        }
+
+    # Single-Pass In-Place Video Edit (automatically uses Pass 1 BG-preserving prompt when no custom background!)
+    raw_refs: List[Path] = [project_dir / src_vid_rel]
+    if anchor_path:
+        raw_refs.append(anchor_path)
+    if garment_back_path:
+        raw_refs.append(garment_back_path)
+
+    keep_orig_bg = use_pass1_only or (bg_path is None)
+    prompt_to_use = (
+        shot.flow_pass1_prompt_en
+        if (keep_orig_bg and shot.flow_pass1_prompt_en)
+        else shot.flow_prompt_en
+    )
+    req_id = f"vid_{project.project_id[-6:]}_{shot.shot_id}_{uuid.uuid4().hex[:6]}"
+    res = _submit_single_video_edit_pass(
+        active_tab=active_tab,
+        project_dir=project_dir,
+        raw_refs=raw_refs,
+        prompt_text=prompt_to_use,
+        req_id=req_id,
+        model=model,
+        aspect=aspect,
+        resolution=resolution,
+        output_resolution=output_resolution,
+        dur_int=dur_int,
+        max_credits=max_credits,
+        own_media=own_media,
+        cdp_url=cdp_url,
+    )
     out_rel = f"flow_outputs/{shot.shot_id}_flow.mp4"
     out_abs = project_dir / out_rel
     out_abs.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(downloaded, out_abs)
-    return {"rel_path": out_rel, "credits": credits, "tab": active_tab, "request_id": req_id}
+    shutil.copy2(res["downloaded"], out_abs)
+    return {
+        "rel_path": out_rel,
+        "credits": int(res["credits"]),
+        "two_pass": False,
+        "tab": active_tab,
+        "request_id": req_id,
+        "asset_id": res.get("asset_id"),
+    }

@@ -108,14 +108,22 @@ async function run() {
     return JSON.stringify({ space: task.spaceId, name: task.name, tabs: tabs.map((t) => ({ tab: t.label || null, title: t.title, url: t.url, active: t.active, openedBy: t.openedBy })) }, null, 2);
   }
   if (A.cmd === 'open') {
-    // 在本空间开一个 Flow 页（已有空白 p1 就用它），返回标签。
+    // 在本空间开一个 Flow 页（已有空白页或 Flow 首页就复用），返回标签。
     const pages = await task.tabs();
-    const blank = pages.find((t) => t.label && /^(chrome:\/\/newtab|about:blank)/.test(t.url));
-    const page = blank ? task.page(blank.label) : await task.newPage();
+    const reusable = pages.find((t) => t.label && /^(chrome:\/\/newtab|about:blank|https:\/\/flow\.google\.com\/?$)/.test(t.url));
+    const page = reusable ? task.page(reusable.label) : await task.newPage();
     await installHook(page, A.url);
     if (A.newProject) {
-      // 在 Flow 首页点「新建项目」（不扣点数），等进到 /project/ 再装网络记录
+      // 在 Flow 首页点「新建项目」（不扣点数），新版 Flow 默认在「快速流程」标签页，需先切到「项目」标签页
       if (!/^https:\/\/flow\.google\.com\/?$/.test(await page.url())) throw new Stop('不在 Flow 首页，没新建项目');
+      const hasNewBtn = await page.evaluate(FIND, { role: 'button', name: 'add 新建项目', all: true });
+      if (hasNewBtn !== 1) {
+        const hasProjectsTab = await page.evaluate(FIND, { role: 'tab', name: 'grid_view 项目', all: true });
+        if (hasProjectsTab === 1) {
+          await page.click(await target(page, { role: 'tab', name: 'grid_view 项目' }), { label: '切换到项目列表' });
+          await page.waitForTimeout(800);
+        }
+      }
       await page.click(await target(page, { role: 'button', name: 'add 新建项目' }), { label: '新建 Flow 项目' });
       await page.waitForURL(/\/project\/[0-9a-f-]{36}/, { timeout: 30000 });
       await installHook(page);

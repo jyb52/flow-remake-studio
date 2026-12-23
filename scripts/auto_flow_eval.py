@@ -52,18 +52,26 @@ from app.pipeline.step4_qa import evaluate_shot_qa  # noqa: E402
 from app.storage import create_project, get_project_dir, save_project  # noqa: E402
 
 
-def _make_contact_sheet(sbs_mp4: Path, out_jpg: Path, panels: int = 6) -> None:
+def _make_contact_sheet(sbs_mp4: Path, out_jpg: Path, panels: int = 6, max_sec: float | None = None) -> None:
     cap = cv2.VideoCapture(str(sbs_mp4))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 1)
     fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
-    idxs = np.linspace(0, max(0, total - 1), panels, dtype=int)
+    max_frame = max(0, total - 1)
+    if max_sec is not None and max_sec > 0.1:
+        max_frame = min(max_frame, max(1, int(round(max_sec * fps)) - 1))
+    idxs = np.linspace(0, max_frame, panels, dtype=int)
     tiles = []
+    tile_w = 420
+    tile_h: int | None = None
     for idx in idxs:
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
         ok, fr = cap.read()
         if ok and fr is not None:
-            tile = cv2.resize(fr, (420, 374), interpolation=cv2.INTER_AREA)
-            cv2.rectangle(tile, (0, 0), (420, 30), (15, 18, 28), -1)
+            if tile_h is None:
+                fh, fw = fr.shape[:2]
+                tile_h = max(180, int(round(tile_w * (fh / float(max(1, fw))))))
+            tile = cv2.resize(fr, (tile_w, tile_h), interpolation=cv2.INTER_AREA)
+            cv2.rectangle(tile, (0, 0), (tile_w, 30), (15, 18, 28), -1)
             cv2.putText(
                 tile,
                 f"t={idx / fps:.2f}s | L: Source vs R: Flow Remake",
@@ -86,8 +94,9 @@ def main() -> None:
     parser.add_argument("--video", required=True, help="Path to source short video (.mp4/.mov)")
     parser.add_argument("--model", required=True, help="Path to target model reference image")
     parser.add_argument("--garment", required=True, help="Path to target garment/product front image")
-    parser.add_argument("--garment-back", default=None, help="Optional path to garment back image")
-    parser.add_argument("--background", required=True, help="Path to target background photo (e.g. iPhone photo)")
+    parser.add_argument("--garment-back", default=None, help="Optional path to garment back image (for 180° turns)")
+    parser.add_argument("--product-detail", default=None, help="Optional path to garment/product close-up detail image")
+    parser.add_argument("--background", default=None, help="Optional path to target background photo (omit to preserve source background + auto-remove watermarks)")
     parser.add_argument("--model-desc", default="年轻亚洲女穿搭博主，自然清透妆容，精准还原参考图人脸")
     parser.add_argument("--garment-desc", default="参考图待售服装（严格锁定版型、纽扣、领口、颜色与面料纹理）")
     parser.add_argument("--background-desc", default="参考图真实自然光手机实拍背景（匹配自然光影与景深虚化）")
@@ -97,6 +106,8 @@ def main() -> None:
     parser.add_argument("--output-resolution", choices=("360", "720", "1080"), default="360", help="Download resolution")
     parser.add_argument("--max-image-credits", type=int, default=20, help="Max credits allowed per keyframe edit")
     parser.add_argument("--max-video-credits", type=int, default=50, help="Max credits allowed per shot video")
+    parser.add_argument("--two-pass", action="store_true", help="Force Two-Pass 1:1 Ultra-Lock (Pass 1 foreground -> Pass 2 background)")
+    parser.add_argument("--auto-two-pass-retry", action="store_true", help="Automatically retry with Two-Pass lock if Single-Pass QA camera_fidelity < 72 or |timing_offset| >= 400ms")
     parser.add_argument("--max-shots", type=int, default=0, help="Limit number of shots to run (0 = all shots)")
     parser.add_argument("--tab", default=None, help="Existing Flow browser tab label (e.g. p1)")
     parser.add_argument("--run-name", default=None, help="Custom evaluation run name")
@@ -122,8 +133,12 @@ def main() -> None:
     if args.garment_back:
         shutil.copy2(args.garment_back, pdir / "assets" / f"garment_back{Path(args.garment_back).suffix or '.jpg'}")
         proj.assets.garment_back_path = f"assets/garment_back{Path(args.garment_back).suffix or '.jpg'}"
-    shutil.copy2(args.background, pdir / "assets" / f"background{Path(args.background).suffix or '.jpg'}")
-    proj.assets.background_image_path = f"assets/background{Path(args.background).suffix or '.jpg'}"
+    if args.product_detail:
+        shutil.copy2(args.product_detail, pdir / "assets" / f"product_detail{Path(args.product_detail).suffix or '.jpg'}")
+        proj.assets.product_detail_path = f"assets/product_detail{Path(args.product_detail).suffix or '.jpg'}"
+    if args.background:
+        shutil.copy2(args.background, pdir / "assets" / f"background{Path(args.background).suffix or '.jpg'}")
+        proj.assets.background_image_path = f"assets/background{Path(args.background).suffix or '.jpg'}"
     proj.assets.model_desc = args.model_desc
     proj.assets.garment_desc = args.garment_desc
     proj.assets.background_desc = args.background_desc
@@ -163,7 +178,7 @@ def main() -> None:
         save_project(proj)
         print(f"  -> Keyframe saved: {shot.edited_start_frame_path} (credits={kf_res['credits']})")
 
-        print(f"[STEP 3] Browser Flow 1:1 video edit -> {shot.shot_id} ({args.video_model}, {args.resolution}p -> {args.output_resolution}p)...")
+        print(f"[STEP 3] Browser Flow 1:1 video edit -> {shot.shot_id} ({args.video_model}, {args.resolution}p -> {args.output_resolution}p, two_pass={args.two_pass})...")
         vid_res = generate_shot_video_via_hualun(
             proj,
             shot,
@@ -172,10 +187,12 @@ def main() -> None:
             resolution=args.resolution,
             output_resolution=args.output_resolution,
             max_credits=args.max_video_credits,
+            two_pass=args.two_pass,
             tab=active_tab,
         )
         active_tab = vid_res["tab"]
-        total_credits += int(vid_res.get("credits", 0))
+        shot_credits = int(vid_res.get("credits", 0))
+        total_credits += shot_credits
         shot.generated_clip_path = vid_res["rel_path"]
 
         print(f"[STEP 4A] Running Optical Flow + Timing Offset + VLM QA on {shot.shot_id}...")
@@ -185,6 +202,46 @@ def main() -> None:
             f"  -> QA {shot.shot_id}: cam={shot.qa.camera_fidelity_score}, anchor={shot.qa.visual_anchor_score}, "
             f"offset={shot.qa.timing_offset_ms:+.1f}ms, passed={shot.qa.passed} | issues={shot.qa.issues}"
         )
+
+        # Auto-upgrade to Two-Pass 1:1 Ultra-Lock when Single-Pass QA drifts and credit budget permits
+        if (
+            args.auto_two_pass_retry
+            and not args.two_pass
+            and proj.assets.background_image_path
+            and (shot.qa.camera_fidelity_score < 72.0 or abs(shot.qa.timing_offset_ms) >= 400.0)
+            and (args.max_video_credits - shot_credits) >= 6
+        ):
+            print(f"  [AUTO-RETRY] QA cam={shot.qa.camera_fidelity_score} / offset={shot.qa.timing_offset_ms:+.1f}ms -> upgrading {shot.shot_id} to Two-Pass 1:1 Lock...")
+            prev_clip = pdir / "flow_outputs" / f"{shot.shot_id}_single_pass_backup.mp4"
+            shutil.copy2(pdir / shot.generated_clip_path, prev_clip)
+            prev_qa = shot.qa
+            try:
+                tp_res = generate_shot_video_via_hualun(
+                    proj,
+                    shot,
+                    pdir,
+                    model=args.video_model,
+                    resolution=args.resolution,
+                    output_resolution=args.output_resolution,
+                    max_credits=args.max_video_credits - shot_credits,
+                    two_pass=True,
+                    tab=active_tab,
+                )
+                total_credits += int(tp_res.get("credits", 0))
+                shot.generated_clip_path = tp_res["rel_path"]
+                new_qa = evaluate_shot_qa(proj, shot, pdir, vlm_hook=vlm_hook)
+                if new_qa.camera_fidelity_score >= prev_qa.camera_fidelity_score:
+                    shot.qa = new_qa
+                    print(f"  -> Two-Pass ACCEPTED: cam={new_qa.camera_fidelity_score} (was {prev_qa.camera_fidelity_score}), offset={new_qa.timing_offset_ms:+.1f}ms")
+                else:
+                    shutil.copy2(prev_clip, pdir / shot.generated_clip_path)
+                    shot.qa = prev_qa
+                    print(f"  -> Kept Single-Pass (cam={prev_qa.camera_fidelity_score} > Two-Pass {new_qa.camera_fidelity_score})")
+                save_project(proj)
+            except Exception as retry_err:
+                shutil.copy2(prev_clip, pdir / shot.generated_clip_path)
+                shot.qa = prev_qa
+                print(f"  -> Two-Pass retry skipped/failed: {retry_err}")
         if shot.qa.vlm_notes:
             print(f"  -> VLM QA: {shot.qa.vlm_notes}")
 
@@ -206,8 +263,22 @@ def main() -> None:
     save_project(proj)
 
     out_sheet = pdir / "exports" / "eval_sbs_contact_sheet.jpg"
+    eval_max_sec = sum(s.duration_sec for s in target_shots) if (args.max_shots > 0 and len(target_shots) < len(proj.shots)) else None
     if sbs_rel:
-        _make_contact_sheet(pdir / sbs_rel, out_sheet, panels=6)
+        _make_contact_sheet(pdir / sbs_rel, out_sheet, panels=6, max_sec=eval_max_sec)
+
+    # Also compute post-assembly QA on the DTW + camera-locked final shot slice so eval_report.json
+    # proves quantitative improvement after Step 4B alignment!
+    assembled_shot_qa = {}
+    if len(target_shots) == 1 and final_rel:
+        s0 = target_shots[0]
+        orig_gen = s0.generated_clip_path
+        try:
+            s0.generated_clip_path = final_rel
+            post_qa = evaluate_shot_qa(proj, s0, pdir, vlm_hook=None)
+            assembled_shot_qa[s0.shot_id] = post_qa.model_dump()
+        finally:
+            s0.generated_clip_path = orig_gen
 
     report = {
         "project_id": proj.project_id,
@@ -221,6 +292,7 @@ def main() -> None:
                 "camera": s.camera.motion_type,
                 "transition_out": s.transition_out.transition_type if s.transition_out else None,
                 "qa": s.qa.model_dump(),
+                "post_assembly_qa": assembled_shot_qa.get(s.shot_id),
             }
             for s in target_shots
         ],

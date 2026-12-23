@@ -158,8 +158,18 @@ def quote(tab):
     snap=snapshot(tab)
     if page_errors(tab): raise Stop('页面标记素材无效或模型不兼容；未提交')
     costs=re.findall(r'生成将消耗\s*([\d,]+)\s*个点数',snap)
-    if len(set(costs))!=1 or not model or not selected: raise Stop('无法唯一核实模型/费用/参数；未提交')
-    q={'project':project,'account':account,'model':model[0].replace('arrow_drop_down','').strip(),'selected':selected,'credits':int(costs[0].replace(',',''))}
+    if model:
+        model_name=model[0].replace('arrow_drop_down','').strip()
+    elif 'videocam 视频' in selected and ('时长随素材而定' in snap or query(tab,'flow-video-ingredient-chip')):
+        # 2026-12 Flow: 挂载视频素材后自动锁定视频编辑模型并隐藏模型下拉与时长滑杆
+        model_name='video-ingredient-locked'
+    else:
+        model_name=''
+    if len(set(costs))!=1 or not model_name or not selected: raise Stop('无法唯一核实模型/费用/参数；未提交')
+    q={'project':project,'account':account,'model':model_name,'selected':selected,'credits':int(costs[0].replace(',',''))}
+    abtn=query(tab,'button[aria-label^="宽高比："]',{'label':'@aria-label'})
+    if len(abtn)==1 and abtn[0].get('label'):
+        q['aspect_label']=abtn[0]['label'].strip()
     if 'videocam 视频' in selected:
         display=displayed_video_settings(snap)
         if not any(s in selected for s in ('360p info','720p')):
@@ -196,6 +206,13 @@ def restore_approved(tab, approved):
         matching=[r for r in rows if r['text']==name]
         if len(matching)!=1: raise Stop('已批准参数在当前页面不可唯一定位，未提交')
         if matching[0]['checked']!='true': click(tab,name,role='radio')
+    if approved.get('aspect_label') and current.get('aspect_label')!=approved['aspect_label']:
+        want_aspect=approved['aspect_label'].replace('宽高比：','').strip()
+        click(tab,None,selector='button[aria-label^="宽高比："]')
+        choices=query(tab,'[role=menuitem],[role=menuitemradio]')
+        matches=[x for x in choices if x.strip().startswith(want_aspect+' ') or x.strip()==want_aspect]
+        if len(matches)!=1: raise Stop('已批准宽高比在当前菜单不可唯一定位，未提交')
+        click(tab,matches[0],role='menuitem')
     current=quote(tab)
     if current['fingerprint']!=approved['fingerprint']: raise Stop('恢复参数后费用或配置不符，未提交')
     return current
@@ -242,7 +259,22 @@ def configure(tab,kind=None,mode=None,model=None,aspect=None,resolution=None,dur
             if len(current)!=1 or model not in current[0]: raise Stop('模型选择未生效；未提交')
     if aspect:
         prefixes={'16:9':'crop_16_9','9:16':'crop_9_16','4:3':'crop_landscape','1:1':'crop_square','3:4':'crop_portrait'}
-        choose_radio(prefixes[aspect]+' '+aspect)
+        aspect_radio=(prefixes[aspect]+' '+aspect) if aspect in prefixes else aspect
+        rows=query(tab,'[role=radio]',{'text':'.','checked':'@aria-checked'})
+        if any(r['text']==aspect_radio for r in rows):
+            choose_radio(aspect_radio)
+        else:
+            abtn=query(tab,'button[aria-label^="宽高比："]',{'label':'@aria-label'})
+            if len(abtn)!=1: raise Stop('当前模型/模式不提供 '+aspect_radio+'；未提交')
+            if (abtn[0].get('label') or '').strip()!='宽高比：'+aspect:
+                click(tab,None,selector='button[aria-label^="宽高比："]')
+                choices=query(tab,'[role=menuitem],[role=menuitemradio]')
+                matches=[x for x in choices if x.strip().startswith(aspect+' ') or x.strip()==aspect]
+                if len(matches)!=1: raise Stop('宽高比菜单里没有唯一选项 '+aspect+'；未提交')
+                click(tab,matches[0],role='menuitem')
+                abtn2=query(tab,'button[aria-label^="宽高比："]',{'label':'@aria-label'})
+                if len(abtn2)!=1 or (abtn2[0].get('label') or '').strip()!='宽高比：'+aspect:
+                    raise Stop('宽高比选择未生效；未提交')
     if resolution: choose_radio('360p info' if resolution=='360' else '720p')
     if duration:
         rows=query(tab,'[role=radio]',{'text':'.','checked':'@aria-checked'})
@@ -345,8 +377,12 @@ def attach_file(tab,slot,path,own_media=False):
             raise Stop('Flow 要求本人确认上传权利：已把 Ego 里的 '+SPACE+' 空间交给本人；本人在 Ego 里确认后再运行 select-uploaded，不重复上传，不代为勾选')
         options=query(tab,'[role=option]',{'name':'.asset-title','kind':'.type-subtitle','thumb':'img@src'})
         matches=[r for r in options if r.get('name')==resource_name]
-        # 列表里先出现名字、还在处理（没缩略图）时点不动；等缩略图出来才算传完（2026-11-10 Ego 下见到）
-        if len(matches)==1 and matches[0].get('thumb'): break
+        # 旧版列表项内带 img 缩略图；新版 Flow (2026-12) 列表项仅含图标与类型文字（帧模式无类型副标题），上传完成后无 progressbar 即就绪
+        kind_ready=(slot in ('start','end')) or (matches[0].get('kind') in ('图片','视频')) if len(matches)==1 else False
+        if len(matches)==1 and (matches[0].get('thumb') or (kind_ready and not query(tab,'[role=progressbar]'))):
+            if not matches[0].get('thumb'):
+                time.sleep(1.0)
+            break
         if len(matches)>1: raise Stop('上传后出现重名资源；未选择')
         time.sleep(1)
     else: raise Stop('上传后未出现唯一资源；请检查原上传任务，不重复上传')
@@ -367,6 +403,21 @@ def clear_frame(tab,slot):
     controls=query(tab,'flow-ingredient-bar button',{'image':'img@src'})
     if len(controls)!=3 or controls[target].get('image'): raise Stop('帧槽没清空；未继续')
     return {'status':'cleared','slot':slot}
+
+def clear_ingredients(tab):
+    tabcheck(tab)
+    close_picker(tab)
+    close_settings(tab)
+    removed=0
+    for _ in range(12):
+        chips=query(tab,'flow-ingredient-bar flow-ingredient-chip button')
+        if not chips: break
+        call('click',tab,selector='flow-ingredient-bar flow-ingredient-chip button',nth=0)
+        removed+=1
+        time.sleep(0.3)
+    left=query(tab,'flow-ingredient-bar flow-ingredient-chip')
+    if left: raise Stop('素材槽未能全部清空；未继续')
+    return {'status':'cleared','removed':removed}
 
 def select_uploaded(tab,slot,filename):
     if not filename or '/' in filename or '\\' in filename: raise Stop('只能用文件名选已上传素材')
@@ -389,15 +440,13 @@ def select_uploaded(tab,slot,filename):
     options=query(tab,'[role=option]',{'name':'.asset-title','kind':'.type-subtitle','selected':'@aria-selected'})
     matches=[r for r in options if r.get('name')==filename]
     if len(matches)!=1: raise Stop('已上传文件名在选择器中缺失或不唯一；不猜测')
-    name=filename+(' '+matches[0]['kind'] if slot=='ingredient' and matches[0].get('kind') else '')
+    # FIND 规则直接匹配 .asset-title === filename，不受图标前缀（如 image / videocam）变化影响
+    name=filename
     # 刚传完的文件 Flow 会自己选中（2026-11-10 Ego 下见到），再点会超时；没选中才点
     def chosen():
         rows=[r for r in query(tab,'[role=option]',{'name':'.asset-title','selected':'@aria-selected'}) if r.get('name')==filename]
         return len(rows)==1 and rows[0].get('selected')=='true'
-    for _ in range(10):
-        if chosen(): break
-        time.sleep(0.5)
-    else:
+    if not chosen():
         try: click(tab,name,role='option')
         except Stop:
             if not chosen(): raise
@@ -702,10 +751,10 @@ def download_image(tab,asset,path):
             # 2026-11-18：Flow 详情页大图地址由 /image/<资产编号> 改为 /asb/<签名 token>，两种前缀都接受；
             # 资产归属仍由上面的 expected_asset 校验，下载后再由 verify_image 解码兜底。
             for _ in range(20):
-                sources=query(tab,'img[alt="只读图片视图"]',{'src':'@src'})
-                urls=[r['src'] for r in sources
+                sources=query(tab,f'img[alt="只读图片视图"], img[data-media-id="{asset}"]',{'src':'@src'})
+                urls=list(dict.fromkeys(r['src'] for r in sources
                       if urlsplit(r.get('src') or '').path=='/image/'+asset
-                      or urlsplit(r.get('src') or '').path.startswith('/asb/')]
+                      or urlsplit(r.get('src') or '').path.startswith('/asb/')))
                 if urls: break
                 time.sleep(0.5)
             if len(urls)!=1: raise Stop('详情页没有唯一完整图片地址；未下载')
@@ -718,9 +767,26 @@ def download_image(tab,asset,path):
         path.parent.mkdir(parents=True,exist_ok=True)
         temp=path.with_name(path.name+'.part')
         if temp.exists(): raise Stop('发现未完成图片下载文件，请先人工核对')
-        receipt=fetch_media(tab,url,temp,'image')
+        receipt=None
+        # 优先走详情页「下载媒体内容 -> 原始大小」拿真 2K 原图，避免 /asb/ 缩略图仅有 288x512 WebP 导致清晰度骤降
+        if opened and has(tab,'下载媒体内容'):
+            try:
+                dl_res=json.loads(call('menu-download',tab,item='原始大小',path=str(temp),timeout=90000))
+                if dl_res.get('ok') and temp.is_file():
+                    receipt=dl_res
+            except Exception:
+                if temp.exists(): temp.unlink(missing_ok=True)
+                receipt=None
+        if receipt is None:
+            receipt=fetch_media(tab,url,temp,'image')
         info=verify_image(temp)
         extension={'image/jpeg':'.jpg','image/png':'.png','image/webp':'.webp'}.get((receipt.get('type') or '').split(';')[0].lower())
+        if not extension:
+            with temp.open('rb') as f:
+                magic=f.read(16)
+            if magic.startswith(b'\xff\xd8\xff'): extension='.jpg'
+            elif magic.startswith(b'\x89PNG\r\n\x1a\n'): extension='.png'
+            elif magic.startswith(b'RIFF') and b'WEBP' in magic: extension='.webp'
         if not extension: raise Stop('未知图片格式，保留临时文件供核对')
         if path.suffix.lower() not in ('',extension,'.jpeg' if extension=='.jpg' else extension):
             raise Stop('输出扩展名与真实图片格式不符，保留临时文件供核对')
@@ -837,10 +903,21 @@ def watch(j,timeout):
             j['pending_seen']=True;j['status']='running';put(j)
             time.sleep(5)
             continue
+        s_now=snapshot(j['tab'])
+        fail_pat=r'生成失败|无法生成|生成出错|generation failed|This result was blocked|was blocked because|我们将退还本次生成的费用|违反.*政策|不符合.*政策'
+        fail_hits=re.findall(fail_pat,s_now,re.I)
+        if len(fail_hits)>int(j.get('baseline_fail_count',0)):
+            err_lines=[ln.strip() for ln in s_now.splitlines() if re.search(r'失败|无法生成|出错|政策|违反|blocked|prominent|refund|退还|fail',ln,re.I) and not ln.strip().startswith('#')]
+            detail=(' — '+' | '.join(dict.fromkeys(err_lines[:3]))) if err_lines else ''
+            j['status']='failed';j['reason']=f'页面显示生成失败{detail}；不自动重试';put(j);return j
         kind=j.get('kind','video')
         try:
             current=project_image_assets(j['tab']) if kind=='image' else project_video_assets(j['tab'])
         except Stop:
+            if not j.get('pending_seen'):
+                j['status']='submitted';put(j)
+                time.sleep(5)
+                continue
             if j.get('listing_refreshed'): raise
             refresh_completed_listing(j)
             current=project_image_assets(j['tab']) if kind=='image' else project_video_assets(j['tab'])
@@ -928,6 +1005,8 @@ def work(timeout,request_id=None,allow_unresolved=False):
             if query(j['tab'],'flow-pending-tile'): raise Stop('页面已有进行中的生成，先完成原任务')
             close_settings(j['tab'])
             j['baseline']=project_all_asset_ids(j['tab'])
+            fail_pat=r'生成失败|无法生成|生成出错|generation failed|This result was blocked|was blocked because|我们将退还本次生成的费用|违反.*政策|不符合.*政策'
+            j['baseline_fail_count']=len(re.findall(fail_pat,snapshot(j['tab']),re.I))
             if restore_approved(j['tab'],j['quote'])['fingerprint']!=j['quote']['fingerprint']: raise Stop('页面导航后报价改变，未提交')
             close_settings(j['tab'])
             prompt=query(j['tab'],'[contenteditable=true][aria-label="您希望创作什么？"]')
@@ -967,6 +1046,7 @@ def main():
     a=sub.add_parser('attach');a.add_argument('--tab',type=tab_arg,required=True);a.add_argument('--slot',choices=('start','end','ingredient'),required=True);a.add_argument('--asset',required=True)
     a=sub.add_parser('attach-file');a.add_argument('--tab',type=tab_arg,required=True);a.add_argument('--slot',choices=('start','end','ingredient'),required=True);a.add_argument('--file',required=True);a.add_argument('--own-media',action='store_true',help='本人拍的视频/本人照片：自动点 Flow 使用权声明的「我同意」')
     a=sub.add_parser('clear-frame');a.add_argument('--tab',type=tab_arg,required=True);a.add_argument('--slot',choices=('start','end'),required=True)
+    a=sub.add_parser('clear-ingredients');a.add_argument('--tab',type=tab_arg,required=True)
     a=sub.add_parser('select-uploaded');a.add_argument('--tab',type=tab_arg,required=True);a.add_argument('--slot',choices=('start','end','ingredient'),required=True);a.add_argument('--filename',required=True)
     a=sub.add_parser('enqueue');a.add_argument('--tab',type=tab_arg,required=True);a.add_argument('--prompt-file',required=True);a.add_argument('--quote-file',required=True);a.add_argument('--approve-credits',type=int,required=True);a.add_argument('--request-id',required=True);a.add_argument('--start-image-file');a.add_argument('--end-image-file');a.add_argument('--ingredient-file',action='append',default=[]);a.add_argument('--output-resolution',choices=('360','720','1080'))
     a=sub.add_parser('work');a.add_argument('--timeout',type=int,default=180);a.add_argument('--request-id');a.add_argument('--allow-unresolved',action='store_true')
@@ -1039,6 +1119,7 @@ def main():
         elif a.cmd=='attach': emit(attach_existing(a.tab,a.slot,a.asset))
         elif a.cmd=='attach-file': emit(attach_file(a.tab,a.slot,a.file,a.own_media))
         elif a.cmd=='clear-frame': emit(clear_frame(a.tab,a.slot))
+        elif a.cmd=='clear-ingredients': emit(clear_ingredients(a.tab))
         elif a.cmd=='select-uploaded': emit(select_uploaded(a.tab,a.slot,a.filename))
         elif a.cmd=='assets':
             tabcheck(a.tab);rows=project_image_assets(a.tab) if a.kind=='image' else project_video_assets(a.tab)

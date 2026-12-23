@@ -42,7 +42,12 @@ def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.clip(np.dot(a, b) / (na * nb), -1.0, 1.0))
 
 
-def _image_hsv_similarity(img_a: np.ndarray, img_b: np.ndarray) -> float:
+def _image_hsv_similarity(img_a: np.ndarray, img_b: np.ndarray, center_crop: bool = False) -> float:
+    if center_crop:
+        ha, wa = img_a.shape[:2]
+        hb, wb = img_b.shape[:2]
+        img_a = img_a[int(ha * 0.15):int(ha * 0.90), int(wa * 0.20):int(wa * 0.80)]
+        img_b = img_b[int(hb * 0.15):int(hb * 0.90), int(wb * 0.20):int(wb * 0.80)]
     a = cv2.resize(img_a, (224, 224), interpolation=cv2.INTER_AREA)
     b = cv2.resize(img_b, (224, 224), interpolation=cv2.INTER_AREA)
     ha = cv2.calcHist([cv2.cvtColor(a, cv2.COLOR_BGR2HSV)], [0, 1], None, [24, 16], [0, 180, 0, 256])
@@ -93,11 +98,22 @@ def evaluate_shot_qa(
         g_dy = gen_f["flow_dy"][1:gen_n]
         g_zm = gen_f["flow_zoom"][1:gen_n]
         g_mag = gen_f["flow_mag"][1:gen_n]
+        g_sub = gen_f["subject_mag"][1:gen_n]
+        g_sp = gen_f["spatial_motion"][1:gen_n]
+        g_sf = gen_f["spatial_flow"][1:gen_n]
+
+        o_dx = orig_f["flow_dx"][1:]
+        o_dy = orig_f["flow_dy"][1:]
+        o_zm = orig_f["flow_zoom"][1:]
+        o_mag = orig_f["flow_mag"][1:]
+        o_sub = orig_f["subject_mag"][1:]
+        o_sp = orig_f["spatial_motion"][1:]
+        o_sf = orig_f["spatial_flow"][1:]
 
         orig_vec = np.concatenate([
-            _resample_1d(orig_f["flow_dx"][1:], 16),
-            _resample_1d(orig_f["flow_dy"][1:], 16),
-            _resample_1d(orig_f["flow_zoom"][1:] * 2.5, 16),
+            _resample_1d(o_dx, 16),
+            _resample_1d(o_dy, 16),
+            _resample_1d(o_zm * 2.5, 16),
         ])
         gen_vec = np.concatenate([
             _resample_1d(g_dx, 16),
@@ -105,34 +121,67 @@ def evaluate_shot_qa(
             _resample_1d(g_zm * 2.5, 16),
         ])
 
-        cos_sim = _cosine_similarity(orig_vec, gen_vec)
-        orig_energy = float(np.mean(orig_f["flow_mag"][1:])) + 1e-4
-        gen_energy = float(np.mean(g_mag)) + 1e-4
-        energy_ratio = gen_energy / orig_energy
+        orig_cam_mag = float(np.mean(o_mag)) if len(o_mag) else 0.0
+        gen_cam_mag = float(np.mean(g_mag)) if len(g_mag) else 0.0
+        orig_sub_mag = float(np.mean(o_sub)) + 1e-4
+        gen_sub_mag = float(np.mean(g_sub)) + 1e-4
 
-        # Estimate lead/lag timing offset (ms) via normalized cross-correlation of motion energy curves
-        o_curve = _resample_1d(orig_f["flow_mag"][1:], 32)
-        g_curve = _resample_1d(g_mag, 32)
-        o_z = o_curve - float(np.mean(o_curve))
-        g_z = g_curve - float(np.mean(g_curve))
-        if float(np.linalg.norm(o_z)) > 1e-3 and float(np.linalg.norm(g_z)) > 1e-3:
-            max_lag = 7
+        # Signed directional 3x3 spatial body-motion similarity (catches wrong arm/turn direction on static shots too!)
+        o_sp_grid = np.stack([_resample_1d(o_sp[:, c], 32) for c in range(9)], axis=1)    # (32, 9)
+        g_sp_grid = np.stack([_resample_1d(g_sp[:, c], 32) for c in range(9)], axis=1)    # (32, 9)
+        o_sf_grid = np.stack([_resample_1d(o_sf[:, c], 32) for c in range(27)], axis=1)   # (32, 27)
+        g_sf_grid = np.stack([_resample_1d(g_sf[:, c], 32) for c in range(27)], axis=1)   # (32, 27)
+        action_mag_cos = _cosine_similarity(o_sp_grid.reshape(-1), g_sp_grid.reshape(-1))
+        action_dir_cos = (_cosine_similarity(o_sf_grid.reshape(-1), g_sf_grid.reshape(-1)) + 1.0) * 0.5
+        action_cos = 0.55 * max(0.0, action_mag_cos) + 0.45 * action_dir_cos
+
+        # Handle static-tripod shots accurately: don't penalize cosine similarity of random compression noise
+        # when both cameras are genuinely locked off; instead verify steadiness + directional subject motion fidelity!
+        if orig_cam_mag < 0.24 and gen_cam_mag < 0.30:
+            cam_stability = float(np.clip(1.0 - abs(gen_cam_mag - orig_cam_mag) * 1.4, 0.72, 1.0))
+            cos_sim = 0.50 * cam_stability + 0.50 * action_cos
+            energy_ratio = gen_sub_mag / orig_sub_mag
+        elif orig_cam_mag < 0.24 and gen_cam_mag >= 0.30:
+            # Original was locked tripod but generated camera drifted/shook!
+            drift_pen = float(np.clip(1.0 - (gen_cam_mag - 0.22) * 0.9, 0.10, 0.85))
+            cos_sim = 0.60 * drift_pen + 0.40 * action_cos
+            energy_ratio = (gen_cam_mag + gen_sub_mag) / (orig_cam_mag + orig_sub_mag + 1e-4)
+        else:
+            cam_cos = _cosine_similarity(orig_vec, gen_vec)
+            cos_sim = 0.72 * ((cam_cos + 1.0) * 0.5) + 0.28 * action_cos
+            energy_ratio = (gen_cam_mag + 0.35 * gen_sub_mag + 1e-4) / (orig_cam_mag + 0.35 * orig_sub_mag + 1e-4)
+
+        # Estimate lead/lag timing offset (ms) via multi-channel normalized cross-correlation over the
+        # 27-channel signed spatial flow grid (robust to static backgrounds & catches directional pose lag!)
+        o_z = o_sf_grid - np.mean(o_sf_grid, axis=0, keepdims=True)
+        g_z = g_sf_grid - np.mean(g_sf_grid, axis=0, keepdims=True)
+        if float(np.linalg.norm(o_z)) > 1e-2 and float(np.linalg.norm(g_z)) > 1e-2:
+            max_lag = min(6, max(2, int(round(32 * min(0.18, 1.5 / max(1.0, shot.duration_sec))))))
             best_lag = 0
             best_corr = -1e9
+            zero_corr = -1e9
             for lag in range(-max_lag, max_lag + 1):
                 if lag >= 0:
                     a_s, b_s = o_z[:32 - lag], g_z[lag:]
                 else:
                     a_s, b_s = o_z[-lag:], g_z[:32 + lag]
-                c = float(np.dot(a_s, b_s)) / (float(np.linalg.norm(a_s)) * float(np.linalg.norm(b_s)) + 1e-6)
+                num = float(np.sum(a_s * b_s))
+                den = float(np.linalg.norm(a_s) * np.linalg.norm(b_s)) + 1e-6
+                c = num / den
+                if lag == 0:
+                    zero_corr = c
                 if c > best_corr:
                     best_corr = c
                     best_lag = lag
-            timing_offset_ms = round((best_lag / 32.0) * shot.duration_sec * 1000.0, 1)
+            # Only report a non-zero timing offset when the shifted peak meaningfully beats zero-lag alignment
+            if best_corr >= 0.30 and (best_corr - zero_corr) >= 0.06:
+                timing_offset_ms = round((best_lag / 32.0) * shot.duration_sec * 1000.0, 1)
+            else:
+                timing_offset_ms = 0.0
 
         # Energy proximity factor (1.0 when ratio==1, decays smoothly if too fast or too sluggish)
         energy_sim = float(np.exp(-abs(np.log(max(0.15, min(6.0, energy_ratio)))) * 0.7))
-        raw_score = (0.65 * ((cos_sim + 1.0) * 0.5) + 0.35 * energy_sim) * 100.0
+        raw_score = (0.68 * float(np.clip(cos_sim, 0.0, 1.0)) + 0.32 * energy_sim) * 100.0
         cam_score = float(np.clip(raw_score, 0.0, 100.0))
 
         if cam_score < 68.0:
@@ -148,18 +197,54 @@ def evaluate_shot_qa(
         elif energy_ratio > 2.2:
             issues.append("生成镜头运动过于剧烈，可能出现画面抖动或服装模糊")
 
-    # 2. Visual anchor consistency (compare first frame against edited_start_frame or garment_front)
+    # 2. Multi-frame visual anchor & temporal consistency (start vs anchor + start↔mid↔end garment/color stability)
     anchor_score = 85.0
     anchor_rel = shot.edited_start_frame_path or project.assets.garment_front_path
+    cap = cv2.VideoCapture(str(gen_abs))
+    total_gen_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    active_gen_frames = total_gen_frames
+    if (
+        shot.flow_pad_tail_sec > 0.05
+        and shot.flow_input_duration_sec > 0
+        and abs(gen_meta.duration_sec - float(shot.flow_input_duration_sec)) <= 0.30
+    ):
+        keep_r = max(0.25, min(1.0, float(shot.duration_sec) / float(shot.flow_input_duration_sec)))
+        active_gen_frames = max(3, int(round(total_gen_frames * keep_r)))
+
+    def _read_at(f_idx: int) -> Optional[np.ndarray]:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, min(max(0, total_gen_frames - 1), f_idx)))
+        ok_f, fr = cap.read()
+        return fr if (ok_f and fr is not None) else None
+
+    gen_first = _read_at(0)
+    gen_mid = _read_at(active_gen_frames // 2) if active_gen_frames >= 6 else None
+    gen_end = _read_at(int(active_gen_frames * 0.90)) if active_gen_frames >= 6 else None
+    cap.release()
+
+    temporal_consistency: Optional[float] = None
+    if gen_first is not None and gen_mid is not None and gen_end is not None:
+        # Measure start↔mid and start↔end subject-crop color stability (detects mid-clip outfit drift/flicker!)
+        s_mid = _image_hsv_similarity(gen_first, gen_mid, center_crop=True)
+        s_end = _image_hsv_similarity(gen_first, gen_end, center_crop=True)
+        temporal_consistency = 0.55 * s_mid + 0.45 * s_end
+
     if anchor_rel and (project_dir / anchor_rel).exists():
         anchor_img = cv2.imread(str(project_dir / anchor_rel))
-        cap = cv2.VideoCapture(str(gen_abs))
-        ok, gen_first = cap.read()
-        cap.release()
-        if ok and anchor_img is not None and gen_first is not None:
-            anchor_score = _image_hsv_similarity(anchor_img, gen_first)
+        if anchor_img is not None and gen_first is not None:
+            full_sim = _image_hsv_similarity(anchor_img, gen_first, center_crop=False)
+            body_sim = _image_hsv_similarity(anchor_img, gen_first, center_crop=True)
+            start_anchor_sim = 0.55 * full_sim + 0.45 * body_sim
+            if temporal_consistency is not None:
+                anchor_score = 0.65 * start_anchor_sim + 0.35 * temporal_consistency
+            else:
+                anchor_score = start_anchor_sim
             if anchor_score < 60.0:
-                issues.append(f"首帧色调/服装与锚点参考图一致性偏低（{anchor_score:.1f}分），请人工核对服装颜色与版型")
+                issues.append(f"首帧或中尾段色调/服装与锚点参考图一致性偏低（{anchor_score:.1f}分），请核对服装颜色与版型是否中途漂移")
+    elif temporal_consistency is not None:
+        # Even without an edited start anchor, still catch severe mid-clip garment/lighting flicker
+        anchor_score = float(np.clip(temporal_consistency, 0.0, 100.0))
+        if temporal_consistency < 58.0:
+            issues.append(f"检测到片段中后段画面/服装色调漂移明显（时序一致性 {temporal_consistency:.1f}分），建议改用两步锁定法重抽")
 
     # 3. Duration match info
     expected_dur = float(shot.flow_input_duration_sec) if shot.flow_input_duration_sec > 0 else shot.duration_sec
