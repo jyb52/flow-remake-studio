@@ -67,6 +67,7 @@ class QAMetrics(BaseModel):
     camera_fidelity_score: float = 0.0      # 0-100: optical flow correlation with original shot
     motion_energy_ratio: float = 0.0        # ratio of motion magnitude generated / original
     visual_anchor_score: float = 0.0        # 0-100: color/structure alignment with edited keyframe or garment
+    timing_offset_ms: float = 0.0           # detected lead/lag timing offset vs original shot (ms)
     duration_match: bool = True
     generated_duration_sec: float = 0.0
     passed: bool = False
@@ -85,6 +86,9 @@ class ShotInfo(BaseModel):
 
     # Files (relative to project dir)
     clip_path: Optional[str] = None
+    flow_input_clip_path: Optional[str] = None   # Exact integer-sec, 24fps, silent tail-padded clip for Flow 1:1 Edit
+    flow_input_duration_sec: int = 0
+    flow_pad_tail_sec: float = 0.0
     start_frame_path: Optional[str] = None
     mid_frame_path: Optional[str] = None
     end_frame_path: Optional[str] = None
@@ -106,6 +110,8 @@ class ShotInfo(BaseModel):
     recommended_flow_duration: int = 5
     flow_prompt_en: str = ""
     flow_prompt_zh: str = ""
+    flow_pass1_prompt_en: str = ""          # Two-Pass 1:1 Lock Pass 1 (swap person+garment, keep original BG)
+    flow_pass2_prompt_en: str = ""          # Two-Pass 1:1 Lock Pass 2 (swap BG only, keep new person+motion 100%)
     generated_clip_path: Optional[str] = None
 
     # Step 4: QA metrics
@@ -139,7 +145,8 @@ class VideoMeta(BaseModel):
 
 class RenderSettings(BaseModel):
     audio_mode: Literal["original", "generated", "mute"] = "original"
-    timing_mode: Literal["speed_match", "trim_pad"] = "speed_match"
+    timing_mode: Literal["motion_dtw", "speed_match", "trim_pad"] = "motion_dtw"
+    lock_camera_trajectory: bool = True
     target_fps: int = 30
     target_width: Optional[int] = None
     target_height: Optional[int] = None

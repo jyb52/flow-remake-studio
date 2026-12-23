@@ -21,7 +21,7 @@ import cv2
 import numpy as np
 
 from ..models import ProjectData, RenderSettings, ShotInfo, TransitionType
-from .step1_analyzer import run_cmd
+from .step1_analyzer import _compute_frame_features, run_cmd
 
 
 def _cover_resize(frame: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
@@ -38,18 +38,261 @@ def _cover_resize(frame: np.ndarray, target_w: int, target_h: int) -> np.ndarray
     return resized[y0:y0 + target_h, x0:x0 + target_w]
 
 
+def _compute_frames_flow_matrix(frames: List[np.ndarray], target_width: int = 160) -> Tuple[np.ndarray, int]:
+    """Compute dense optical flow `(dx, dy, zoom, mag)` per frame directly from an in-memory BGR frame list."""
+    n = len(frames)
+    if n < 2:
+        return np.zeros((max(1, n), 4), dtype=np.float32), target_width
+
+    h0, w0 = frames[0].shape[:2]
+    scale = target_width / float(w0)
+    new_h = max(32, int(round(h0 * scale)))
+    grays = [
+        cv2.cvtColor(cv2.resize(fr, (target_width, new_h), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2GRAY)
+        for fr in frames
+    ]
+
+    yy, xx = np.mgrid[0:new_h, 0:target_width].astype(np.float32)
+    rx = xx - (target_width * 0.5)
+    ry = yy - (new_h * 0.5)
+    rnorm = np.sqrt(rx * rx + ry * ry) + 1e-5
+    ux = rx / rnorm
+    uy = ry / rnorm
+    ring_mask = rnorm > (min(target_width, new_h) * 0.22)
+
+    mat = np.zeros((n, 4), dtype=np.float32)
+    for i in range(1, n):
+        flow = cv2.calcOpticalFlowFarneback(
+            grays[i - 1], grays[i], None,
+            pyr_scale=0.5, levels=3, winsize=13, iterations=2, poly_n=5, poly_sigma=1.1, flags=0,
+        )
+        fx, fy = flow[..., 0], flow[..., 1]
+        mag = np.sqrt(fx * fx + fy * fy)
+        active = mag > 0.25
+        if int(np.sum(active)) >= 30:
+            dx_v = float(np.median(fx[active]))
+            dy_v = float(np.median(fy[active]))
+            mag_v = float(np.median(mag[active]))
+        else:
+            dx_v = float(np.median(fx))
+            dy_v = float(np.median(fy))
+            mag_v = float(np.median(mag))
+
+        radial = (fx - dx_v) * ux + (fy - dy_v) * uy
+        zmask = ring_mask & active
+        if int(np.sum(zmask)) >= 25:
+            z_v = float(np.median(radial[zmask]))
+        elif np.any(ring_mask):
+            z_v = float(np.median(radial[ring_mask]))
+        else:
+            z_v = 0.0
+        mat[i] = (dx_v, dy_v, z_v, mag_v)
+    return mat, target_width
+
+
+def _compute_dtw_frame_map(orig_mat: np.ndarray, gen_mat: np.ndarray) -> np.ndarray:
+    """
+    Sakoe-Chiba banded Monotonic DTW mapping each original frame index `i in [0, N-1]`
+    to its optimal fractional generated frame index `j in [0, M-1]` so gestures, steps,
+    and camera speed bursts hit on the exact original millisecond.
+    """
+    n = len(orig_mat)
+    m = len(gen_mat)
+    if n < 3 or m < 3:
+        return np.linspace(0.0, max(0, m - 1), n, dtype=np.float32)
+
+    # Normalize features gently (floor std so flat static shots don't amplify sensor noise)
+    def _norm(mat: np.ndarray) -> np.ndarray:
+        w = np.array([1.0, 1.0, 2.5, 1.2], dtype=np.float32)
+        weighted = mat * w
+        mean = np.mean(weighted, axis=0, keepdims=True)
+        std = np.std(weighted, axis=0, keepdims=True) + 0.25
+        return (weighted - mean) / std
+
+    A = _norm(orig_mat)
+    B = _norm(gen_mat)
+
+    band = max(4, int(round(max(n, m) * 0.22)))
+    INF = 1e9
+    dp = np.full((n, m), INF, dtype=np.float32)
+    back = np.zeros((n, m), dtype=np.int8)  # 0=diag, 1=up(i-1,j), 2=left(i,j-1)
+
+    dp[0, 0] = float(np.linalg.norm(A[0] - B[0]))
+    for i in range(n):
+        center_j = int(round((i / float(max(1, n - 1))) * (m - 1)))
+        j_lo = max(0, center_j - band)
+        j_hi = min(m, center_j + band + 1)
+        for j in range(j_lo, j_hi):
+            if i == 0 and j == 0:
+                continue
+            # Light diagonal progress prior prevents unnatural freezes or skips
+            prog_pen = 0.14 * abs((i / float(max(1, n - 1))) - (j / float(max(1, m - 1))))
+            cost = float(np.linalg.norm(A[i] - B[j])) + prog_pen
+            best_prev = INF
+            best_dir = 0
+            if i > 0 and j > 0 and dp[i - 1, j - 1] < best_prev:
+                best_prev = dp[i - 1, j - 1]
+                best_dir = 0
+            if i > 0 and dp[i - 1, j] + 0.18 < best_prev:
+                best_prev = dp[i - 1, j] + 0.18
+                best_dir = 1
+            if j > 0 and dp[i, j - 1] + 0.18 < best_prev:
+                best_prev = dp[i, j - 1] + 0.18
+                best_dir = 2
+            dp[i, j] = cost + best_prev
+            back[i, j] = best_dir
+
+    # Backtrack optimal path and aggregate average j per original frame i
+    path_i: List[int] = []
+    path_j: List[int] = []
+    i, j = n - 1, m - 1
+    while i > 0 or j > 0:
+        path_i.append(i)
+        path_j.append(j)
+        d = int(back[i, j])
+        if d == 0 and i > 0 and j > 0:
+            i -= 1
+            j -= 1
+        elif d == 1 and i > 0:
+            i -= 1
+        elif j > 0:
+            j -= 1
+        else:
+            break
+    path_i.append(0)
+    path_j.append(0)
+
+    sums = np.zeros(n, dtype=np.float32)
+    counts = np.zeros(n, dtype=np.float32)
+    for pi, pj in zip(path_i, path_j):
+        sums[pi] += pj
+        counts[pi] += 1.0
+    raw_map = np.where(counts > 0, sums / np.maximum(counts, 1.0), np.linspace(0, m - 1, n))
+
+    # Smooth the warp curve (5-frame kernel) & enforce strict monotonicity so motion stays silky smooth
+    if n >= 5:
+        ker = np.array([0.1, 0.2, 0.4, 0.2, 0.1], dtype=np.float32)
+        padded = np.pad(raw_map, (2, 2), mode="edge")
+        smoothed = np.convolve(padded, ker, mode="valid")
+    else:
+        smoothed = raw_map
+    smoothed[0] = 0.0
+    smoothed[-1] = float(m - 1)
+    smoothed = np.maximum.accumulate(np.clip(smoothed, 0.0, float(m - 1)))
+    return smoothed.astype(np.float32)
+
+
+def _resample_frames_by_indices(raw: List[np.ndarray], indices: np.ndarray) -> List[np.ndarray]:
+    src_n = len(raw)
+    aligned: List[np.ndarray] = []
+    for idx_f in indices:
+        i0 = int(np.floor(idx_f))
+        i1 = min(src_n - 1, i0 + 1)
+        alpha = float(idx_f - i0)
+        if alpha < 0.05 or i0 == i1:
+            aligned.append(raw[i0].copy())
+        elif alpha > 0.95:
+            aligned.append(raw[i1].copy())
+        else:
+            aligned.append(cv2.addWeighted(raw[i0], 1.0 - alpha, raw[i1], alpha, 0.0))
+    return aligned
+
+
+def _lock_camera_trajectory_frames(
+    orig_mat: np.ndarray,
+    aligned_frames: List[np.ndarray],
+    feat_w: int = 160,
+) -> List[np.ndarray]:
+    """
+    Apply a smooth, bounded (±5% overscan) affine residual camera correction so the generated clip's
+    global camera pan/tilt/push-in curve matches the original shot 1:1 with zero black borders.
+    """
+    n = len(aligned_frames)
+    if n < 4 or len(orig_mat) < 4:
+        return aligned_frames
+
+    gen_mat, gw = _compute_frames_flow_matrix(aligned_frames, target_width=feat_w)
+    # Resample original optical flow matrix to exact length n
+    xs_old = np.linspace(0.0, 1.0, len(orig_mat))
+    xs_new = np.linspace(0.0, 1.0, n)
+    orig_dx = np.interp(xs_new, xs_old, orig_mat[:, 0]) / float(feat_w)
+    orig_dy = np.interp(xs_new, xs_old, orig_mat[:, 1]) / float(feat_w)
+    orig_zm = np.interp(xs_new, xs_old, orig_mat[:, 2]) / float(feat_w)
+
+    gen_dx = gen_mat[:, 0] / float(gw)
+    gen_dy = gen_mat[:, 1] / float(gw)
+    gen_zm = gen_mat[:, 2] / float(gw)
+
+    # Residual image-space shift needed to match original optical flow
+    err_dx = orig_dx - gen_dx
+    err_dy = orig_dy - gen_dy
+    err_zm = orig_zm - gen_zm
+
+    rms_err = float(np.sqrt(np.mean(err_dx ** 2 + err_dy ** 2 + err_zm ** 2)))
+    if rms_err < 0.0012:
+        # Already tightly locked — skip resampling to preserve maximum native sharpness
+        return aligned_frames
+
+    # Leaky integration keeps camera path accurate without unbounded random-walk drift
+    cum_tx = np.zeros(n, dtype=np.float32)
+    cum_ty = np.zeros(n, dtype=np.float32)
+    cum_zm = np.zeros(n, dtype=np.float32)
+    for i in range(1, n):
+        cum_tx[i] = cum_tx[i - 1] * 0.94 + float(err_dx[i])
+        cum_ty[i] = cum_ty[i - 1] * 0.94 + float(err_dy[i])
+        cum_zm[i] = cum_zm[i - 1] * 0.94 + float(err_zm[i])
+
+    # Remove DC offset & smooth gently (5-frame window)
+    if n >= 5:
+        ker = np.array([0.1, 0.2, 0.4, 0.2, 0.1], dtype=np.float32)
+        cum_tx = np.convolve(np.pad(cum_tx, (2, 2), mode="edge"), ker, mode="valid")
+        cum_ty = np.convolve(np.pad(cum_ty, (2, 2), mode="edge"), ker, mode="valid")
+        cum_zm = np.convolve(np.pad(cum_zm, (2, 2), mode="edge"), ker, mode="valid")
+
+    cum_tx = np.clip(cum_tx - float(np.mean(cum_tx)), -0.045, 0.045)
+    cum_ty = np.clip(cum_ty - float(np.mean(cum_ty)), -0.045, 0.045)
+    cum_zm = np.clip(cum_zm - float(np.min(cum_zm)), 0.0, 0.08)
+
+    max_shift = float(max(np.max(np.abs(cum_tx)), np.max(np.abs(cum_ty))))
+    base_overscan = 1.0 + max_shift * 2.15  # guarantees zero black borders
+
+    h, w = aligned_frames[0].shape[:2]
+    cx, cy = w * 0.5, h * 0.5
+    locked: List[np.ndarray] = []
+    for i, fr in enumerate(aligned_frames):
+        sc = float(base_overscan + cum_zm[i])
+        tx_px = float(cum_tx[i] * w)
+        ty_px = float(cum_ty[i] * h)
+        M = np.array(
+            [
+                [sc, 0.0, (1.0 - sc) * cx + tx_px],
+                [0.0, sc, (1.0 - sc) * cy + ty_px],
+            ],
+            dtype=np.float32,
+        )
+        warped = cv2.warpAffine(fr, M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+        locked.append(warped)
+    return locked
+
+
 def _load_aligned_frames(
     video_path: Path,
     target_frames: int,
     target_w: int,
     target_h: int,
-    timing_mode: str = "speed_match",
+    timing_mode: str = "motion_dtw",
+    orig_clip_path: Optional[Path] = None,
+    orig_duration_sec: Optional[float] = None,
+    flow_input_duration_sec: int = 0,
+    flow_pad_tail_sec: float = 0.0,
+    lock_camera_trajectory: bool = False,
 ) -> List[np.ndarray]:
-    """Read clip and align it to exact `target_frames` frames at `(target_w, target_h)`."""
+    """Read clip, auto-strip Flow freeze-padding tail, align to `target_frames`, and optionally lock camera trajectory."""
     cap = cv2.VideoCapture(str(video_path))
     if not cap.isOpened():
         raise RuntimeError(f"Cannot open clip: {video_path}")
 
+    gen_fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
     raw: List[np.ndarray] = []
     while True:
         ok, frame = cap.read()
@@ -61,28 +304,64 @@ def _load_aligned_frames(
     if not raw:
         raise RuntimeError(f"Clip contains 0 readable frames: {video_path}")
 
+    # Auto-strip tail freeze padding if this clip came back from Google Flow's exact-integer flow_input.mp4
+    gen_dur = len(raw) / float(gen_fps)
+    if (
+        orig_clip_path is not None
+        and video_path.resolve() != orig_clip_path.resolve()
+        and flow_pad_tail_sec > 0.05
+        and flow_input_duration_sec > 0
+        and orig_duration_sec
+        and abs(gen_dur - float(flow_input_duration_sec)) <= 0.30
+    ):
+        keep_ratio = max(0.25, min(1.0, float(orig_duration_sec) / float(flow_input_duration_sec)))
+        keep_n = max(2, int(round(len(raw) * keep_ratio)))
+        raw = raw[:keep_n]
+
     target_frames = max(2, target_frames)
     src_n = len(raw)
 
     if timing_mode == "trim_pad":
         if src_n >= target_frames:
-            return raw[:target_frames]
-        return raw + [raw[-1].copy() for _ in range(target_frames - src_n)]
-
-    # Default: smooth speed_match across the exact frame budget so the full gesture hits the exact beat
-    indices = np.linspace(0, src_n - 1, target_frames)
-    aligned: List[np.ndarray] = []
-    for idx_f in indices:
-        i0 = int(np.floor(idx_f))
-        i1 = min(src_n - 1, i0 + 1)
-        alpha = float(idx_f - i0)
-        if alpha < 0.05 or i0 == i1:
-            aligned.append(raw[i0].copy())
-        elif alpha > 0.95:
-            aligned.append(raw[i1].copy())
+            aligned = raw[:target_frames]
         else:
-            blended = cv2.addWeighted(raw[i0], 1.0 - alpha, raw[i1], alpha, 0.0)
-            aligned.append(blended)
+            aligned = raw + [raw[-1].copy() for _ in range(target_frames - src_n)]
+        return aligned
+
+    orig_mat: Optional[np.ndarray] = None
+    has_distinct_orig = (
+        orig_clip_path is not None
+        and orig_clip_path.exists()
+        and video_path.resolve() != orig_clip_path.resolve()
+    )
+
+    if timing_mode == "motion_dtw" and has_distinct_orig:
+        orig_feats = _compute_frame_features(orig_clip_path, target_width=160)
+        orig_mat = np.stack(
+            [orig_feats["flow_dx"], orig_feats["flow_dy"], orig_feats["flow_zoom"], orig_feats["flow_mag"]],
+            axis=1,
+        )
+        gen_mat, _ = _compute_frames_flow_matrix(raw, target_width=160)
+        dtw_map = _compute_dtw_frame_map(orig_mat, gen_mat)
+        # Resample DTW map from len(orig_mat) -> exact target_frames
+        xs_old = np.linspace(0.0, 1.0, len(dtw_map))
+        xs_new = np.linspace(0.0, 1.0, target_frames)
+        indices = np.interp(xs_new, xs_old, dtw_map)
+        aligned = _resample_frames_by_indices(raw, indices)
+    else:
+        # Linear smooth speed_match across exact frame budget
+        indices = np.linspace(0, src_n - 1, target_frames)
+        aligned = _resample_frames_by_indices(raw, indices)
+
+    if lock_camera_trajectory and has_distinct_orig:
+        if orig_mat is None:
+            orig_feats = _compute_frame_features(orig_clip_path, target_width=160)
+            orig_mat = np.stack(
+                [orig_feats["flow_dx"], orig_feats["flow_dy"], orig_feats["flow_zoom"], orig_feats["flow_mag"]],
+                axis=1,
+            )
+        aligned = _lock_camera_trajectory_frames(orig_mat, aligned, feat_w=160)
+
     return aligned
 
 
@@ -266,12 +545,18 @@ def assemble_final_video(
             raise FileNotFoundError(f"镜头 {shot.shot_id} 缺少视频素材")
 
         n_frames = max(2, int(round(shot.duration_sec * fps)))
+        orig_abs = (project_dir / shot.clip_path) if (shot.clip_path and (project_dir / shot.clip_path).exists()) else None
         frames = _load_aligned_frames(
             project_dir / clip_rel,
             target_frames=n_frames,
             target_w=target_w,
             target_h=target_h,
             timing_mode=cfg.timing_mode,
+            orig_clip_path=orig_abs,
+            orig_duration_sec=shot.duration_sec,
+            flow_input_duration_sec=shot.flow_input_duration_sec,
+            flow_pad_tail_sec=shot.flow_pad_tail_sec,
+            lock_camera_trajectory=cfg.lock_camera_trajectory,
         )
         shot_frame_lists.append(frames)
 

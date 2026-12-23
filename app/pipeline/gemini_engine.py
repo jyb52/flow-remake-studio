@@ -560,22 +560,27 @@ def generate_shot_video_via_api(
                 f"{shot.flow_prompt_en} No dialogue, no background music."
             )
         elif active_mode == "omni_v2v" and has_orig_clip:
-            _upload_img(shot.edited_start_frame_path, "target edited look (new model, outfit, and background matching frame 1)")
-            _upload_img(project.assets.model_image_path, "target model face & identity")
-            _upload_img(project.assets.garment_front_path, "target garment front view")
-            _upload_img(project.assets.garment_back_path, "target garment back view")
-            _upload_img(project.assets.background_image_path, "target background setting")
+            # Strict 1:1 In-Place Video Editing: upload ONLY edited_start_frame (+ optional garment_back)
+            # alongside the exact-integer silent flow_input_clip so Omni 1.2 Flash pixel-locks the source motion!
+            if has_edited_start:
+                _upload_img(shot.edited_start_frame_path, "exact target appearance (new model, outfit, and background matching frame 1)")
+                _upload_img(project.assets.garment_back_path, "garment back view if subject turns away")
+            else:
+                _upload_img(project.assets.model_image_path, "target model face & identity")
+                _upload_img(project.assets.garment_front_path, "target garment front view")
+                _upload_img(project.assets.garment_back_path, "target garment back view")
+                _upload_img(project.assets.background_image_path, "target background setting")
 
-            vid_uri, vid_mime = _upload_and_wait(client, project_dir / shot.clip_path, strip_audio=True)
+            src_vid_rel = shot.flow_input_clip_path if (shot.flow_input_clip_path and (project_dir / shot.flow_input_clip_path).exists()) else shot.clip_path
+            vid_uri, vid_mime = _upload_and_wait(client, project_dir / src_vid_rel, strip_audio=True)
             input_parts.append({"type": "video", "uri": vid_uri, "mime_type": vid_mime})
 
-            roles_str = " ".join(img_roles)
             prompt_text = (
-                f"Edit this uploaded video in a single unbroken continuous shot with no added cuts. "
-                f"Keep the EXACT original camera movement ({shot.camera.motion_prompt_en}), body motion timing, framing, and pacing. "
-                f"Replace the person, outfit/product, and background environment to match the uploaded reference images ({roles_str}). "
-                f"Preserve every detail of the garment ({project.assets.garment_desc}) consistently on every frame with natural cloth physics and realistic lighting. "
-                f"No dialogue, no background music."
+                f"Edit this uploaded video in place: replace ONLY the person, clothing, and background to match the uploaded reference image(s). "
+                f"Keep the exact garment details ({project.assets.garment_desc}) consistent on every frame. "
+                f"Do NOT invent new movements or re-time the clip — preserve the EXACT frame-by-frame body pose, limb positions, "
+                f"hand gestures, walking cadence, camera trajectory, zoom speed, and framing of the original video in a single unbroken shot with zero cuts. "
+                f"Keep everything else the same. No dialogue, no background music."
             )
         else:
             _upload_img(shot.edited_start_frame_path, "anchor visual look")

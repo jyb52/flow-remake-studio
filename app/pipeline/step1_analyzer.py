@@ -559,6 +559,35 @@ def analyze_video_step1(
             str(clip_abs),
         ])
 
+        # Also build a Flow-ready 1:1 Video-Edit input clip:
+        # Exact integer duration (3-15s) matching Google Flow's duration dropdown via tail-frame freeze padding,
+        # 24fps, max-720p short edge, audio stripped (-an) so Omni 1.2 Flash never stretches or re-times actions!
+        flow_int_dur = int(max(3, min(15, math.ceil(duration_sec))))
+        pad_tail_sec = round(max(0.0, flow_int_dur - duration_sec), 3)
+        flow_in_rel = f"shots/{shot_id}_flow_input.mp4"
+        flow_in_abs = project_dir / flow_in_rel
+        vf_parts = ["fps=24"]
+        if min(meta.width, meta.height) > 720:
+            if meta.height >= meta.width:
+                vf_parts.append("scale=720:-2")
+            else:
+                vf_parts.append("scale=-2:720")
+        if pad_tail_sec > 0.02:
+            vf_parts.append(f"tpad=stop_mode=clone:stop_duration={pad_tail_sec + 0.15:.3f}")
+        run_cmd([
+            "ffmpeg", "-y",
+            "-i", str(clip_abs),
+            "-vf", ",".join(vf_parts),
+            "-t", f"{flow_int_dur}.000",
+            "-an",
+            "-c:v", "libx264",
+            "-preset", "fast",
+            "-crf", "18",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+            str(flow_in_abs),
+        ])
+
         # Extract clean keyframes (slightly inset from transition boundaries to avoid motion blur)
         inset = min(3, max(0, (e_frame - s_frame) // 6))
         kf_start_idx = min(total_frames - 1, s_frame + inset)
@@ -583,6 +612,9 @@ def analyze_video_step1(
                 start_frame_idx=s_frame,
                 end_frame_idx=e_frame,
                 clip_path=clip_rel,
+                flow_input_clip_path=flow_in_rel,
+                flow_input_duration_sec=flow_int_dur,
+                flow_pad_tail_sec=pad_tail_sec,
                 start_frame_path=start_kf_rel,
                 mid_frame_path=mid_kf_rel,
                 end_frame_path=end_kf_rel,

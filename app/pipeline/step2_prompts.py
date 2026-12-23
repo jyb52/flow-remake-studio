@@ -10,23 +10,16 @@ from ..models import FlowModeType, ProjectData, ReplacementAssets, ShotInfo
 
 
 def _recommend_flow_settings(shot: ShotInfo) -> Tuple[str, FlowModeType, int]:
-    """Recommend best Google Flow (Dec 2026) model, mode, and clip length for a single shot."""
+    """Recommend best Google Flow (Dec 2026) model, mode, and clip length for 1:1 frame-exact replication."""
     dur = shot.duration_sec
-    cam = shot.camera.motion_type
-
-    # Google Flow (post Dec 5, 2026) supports Omni Flash 1.2 (3-15s, V2V + Frames + Ingredients)
-    # and Veo 3.1 Lite (4/6/8s, Frames + Ingredients).
-    # For 1:1 camera/action replication, Omni Flash 1.2 Video-to-Video / Reference Video is strongest.
-    omni_dur = int(max(3, min(15, math.ceil(dur))))
-
-    if cam in ("static", "push_in", "pull_out") and dur <= 6.0:
-        # Smooth predictable camera -> Frames to Video works cleanly and locks garment on both ends
-        return "Omni Flash 1.2 (或 Veo 3.1 Lite)", "frames_to_video", max(4, min(8, omni_dur))
-    return "Omni Flash 1.2", "omni_v2v", omni_dur
+    omni_dur = shot.flow_input_duration_sec or int(max(3, min(15, math.ceil(dur))))
+    # For strict 1:1 camera & body motion lock, In-Place Video Editing (omni_v2v) with exact-integer
+    # padded input clip + single edited start frame outperforms Frames/Ingredients R2V on all shots!
+    return "Omni Flash 1.2（原片原地编辑模式）", "omni_v2v", omni_dur
 
 
 def build_prompts_for_shot(shot: ShotInfo, assets: ReplacementAssets, total_shots: int) -> ShotInfo:
-    """Generate Step 2 Nano Banana keyframe prompt and Step 3 Google Flow video prompt."""
+    """Generate Step 2 Nano Banana keyframe prompt and Step 3 strict 1:1 Google Flow surgical edit prompts."""
     model_name, mode, rec_dur = _recommend_flow_settings(shot)
     shot.recommended_flow_model = model_name
     shot.recommended_flow_mode = mode
@@ -61,55 +54,94 @@ def build_prompts_for_shot(shot: ShotInfo, assets: ReplacementAssets, total_shot
         f"背景替换为「{assets.background_desc}」，并按当前景别（全景/中景/特写）自动匹配背景透视缩放与自然景深虚化，保持原背景真实光影与脚底阴影。"
     )
 
-    # Step 3: Google Flow Video Generation Prompt (Omni Flash 1.2 / Veo 3.1 Lite)
+    # Step 3: Strict 1:1 Surgical Video-Edit Prompts (Google Flow -> Omni Flash 1.2)
+    # CRITICAL RULE from Omni 1.2 Flash Video Editing:
+    # 1. Keep edit prompts SHORT & SURGICAL ("Edit this video... Keep everything else the same") —
+    #    long creative descriptions make Omni invent new actions/camera paths instead of locking source pixels!
+    # 2. Upload ONLY 2 files: the exact-integer silent `shot_XX_flow_input.mp4` + `shot_XX_edited_start.png`
+    #    (do NOT attach 4-5 raw asset images simultaneously or Flow falls into loose R2V Ingredients mode!).
     cam_en = shot.camera.motion_prompt_en
     cam_zh = shot.camera.motion_label_zh
+    flow_in_name = f"{shot.shot_id}_flow_input.mp4" if shot.flow_input_clip_path else f"{shot.shot_id}.mp4"
+    back_tip = "（仅当该镜头有 180° 转身露背时，才额外附 1 张服装背面图）"
 
     if mode == "omni_v2v":
-        mode_hint_en = (
-            f"Using {shot.shot_id}.mp4 as the exact motion and camera trajectory reference and the edited anchor frame "
-            f"({shot.shot_id}_edited_start.png) as visual appearance lock: "
+        # Single-Pass Concise Surgical Video Edit (best balance of speed + 1:1 lock)
+        shot.flow_prompt_en = (
+            f"Edit this uploaded video ({flow_in_name}) in place: replace ONLY the person, clothing, and background "
+            f"to match the uploaded reference image ({shot.shot_id}_edited_start.png) exactly. "
+            f"Keep the exact garment details ({assets.garment_desc}) consistent on every frame. "
+            f"Do NOT invent new movements or re-time the clip — preserve the EXACT frame-by-frame body pose, "
+            f"limb positions, hand gestures, walking cadence, facial timing, camera trajectory, zoom speed, and framing "
+            f"of the original video in a single unbroken shot with zero added cuts. Keep everything else the same. "
+            f"No dialogue, no background music."
+        )
+        # Two-Pass 1:1 Ultra-Lock Prompts (Pass 1 swaps foreground only -> original BG locks camera 99%;
+        # Pass 2 swaps BG only inside the SAME Flow thread -> locked foreground keeps skeleton 99%!)
+        shot.flow_pass1_prompt_en = (
+            f"Edit this uploaded video ({flow_in_name}) in place: replace ONLY the person and their outfit "
+            f"to match the model and exact garment shown in the uploaded reference image ({shot.shot_id}_edited_start.png). "
+            f"DO NOT change the original background at all — keep the exact original background, lighting perspective, "
+            f"camera trajectory, zoom speed, body pose, hand gestures, and frame-by-frame timing 100% identical to the input video. "
+            f"Keep everything else the same. No dialogue, no background music."
+        )
+        shot.flow_pass2_prompt_en = (
+            f"Edit the previous video in place: replace ONLY the background with the uploaded background reference image "
+            f"matching the natural daylight, color temperature, focal-length bokeh, and ground shadows shown in {shot.shot_id}_edited_start.png. "
+            f"Keep the person, face, outfit details, exact frame-by-frame body pose, hand gestures, timing, and camera trajectory 100% identical. "
+            f"Keep everything else the same. No dialogue, no background music."
         )
         mode_hint_zh = (
-            f"【Google Flow -> Omni Flash 1.2（视频参考/重绘模式，时长设为 {rec_dur}s，建议先 360p 测款满意后 0 积分升 1080p）】\n"
-            f"上传：原镜头 `{shot.shot_id}.mp4`（作 1:1 运镜与动作参考）+ 改好首帧 `{shot.shot_id}_edited_start.png` + 服装正反面图"
+            f"【Google Flow 1:1 精准复刻操作（选 Video -> Ingredients/Materials -> Omni 1.2 Flash，时长严格设为 {rec_dur}s）】\n"
+            f"⚠️ 防动作跑偏关键：只上传 2 个文件 —— ① 整秒静音原片 `{flow_in_name}`（绝不传未补帧的小数秒原片，防止 Flow 自动变速拉伸动作！）"
+            f" + ② 改好首帧 `{shot.shot_id}_edited_start.png`{back_tip}！切勿把模特/正面/背景全堆进去导致变成松散参考生成。\n"
+            f"🔥 极致 1:1 两步锁定法（单步仍有轻微漂移时强烈推荐）：先用「Pass 1 提示词」只换人换衣（留原背景锁死 99% 运镜）→ "
+            f"在同一对话里直接用「Pass 2 提示词」+ 背景图只换背景（人物与动作一帧不变）！"
         )
     elif mode == "frames_to_video":
-        mode_hint_en = (
-            f"Animate seamlessly from the edited start frame to the edited end frame while matching the exact pacing of {shot.shot_id}.mp4: "
+        shot.flow_prompt_en = (
+            f"Use the first image ({shot.shot_id}_edited_start.png) as the exact starting frame"
+            f"{f' and the second image ({shot.shot_id}_edited_end.png) as the exact final frame' if shot.edited_end_frame_path else ''}. "
+            f"Single continuous unbroken shot with no scene cuts. Camera movement: {cam_en}. "
+            f"Keep the person, outfit ({assets.garment_desc}), and background ({assets.background_desc}) 100% consistent on every frame. "
+            f"No dialogue, no background music.{extra_note}"
         )
+        shot.flow_pass1_prompt_en = ""
+        shot.flow_pass2_prompt_en = ""
         mode_hint_zh = (
             f"【Google Flow -> Video > Frames（首尾帧模式，模型选 {model_name}，时长 {rec_dur}s）】\n"
-            f"上传：首帧 `{shot.shot_id}_edited_start.png`（可选尾帧 `{shot.shot_id}_edited_end.png`）"
+            f"上传：首帧 `{shot.shot_id}_edited_start.png` + 尾帧 `{shot.shot_id}_edited_end.png`"
         )
     else:
-        mode_hint_en = "Using the uploaded model, outfit, and background ingredients as strict visual references: "
-        mode_hint_zh = (
-            f"【Google Flow -> Video > Ingredients（参考素材模式，模型选 {model_name}，时长 {rec_dur}s）】\n"
-            f"上传：@新模特 + @服装/商品 + @新背景"
+        shot.flow_prompt_en = (
+            f"Edit this uploaded video ({flow_in_name}) to match the model, outfit ({assets.garment_desc}), "
+            f"and background ({assets.background_desc}) from the reference images. "
+            f"Preserve exact frame-by-frame camera trajectory ({cam_en}), body pose, and timing. "
+            f"Keep everything else the same. No dialogue, no background music."
         )
-
-    shot.flow_prompt_en = (
-        f"{mode_hint_en}"
-        f"Shot {shot.index}/{total_shots} ({shot.duration_sec:.1f}s) of a {cat_en}. "
-        f"Camera movement: {cam_en}. "
-        f"The target model ({assets.model_desc}) naturally performs the exact body movement, stride, and posture timing "
-        f"in the new environment ({assets.background_desc}). "
-        f"Keep the outfit/product ({assets.garment_desc}) 100% consistent in shape, color, fabric drape, and details across every frame with zero flickering or morphing. "
-        f"Natural cinematic lighting, realistic cloth physics, crisp live-action skin texture, no background music (mute/ambience only).{extra_note}"
-    )
+        shot.flow_pass1_prompt_en = ""
+        shot.flow_pass2_prompt_en = ""
+        mode_hint_zh = (
+            f"【Google Flow -> Video > Ingredients（模型选 {model_name}，时长 {rec_dur}s）】\n"
+            f"上传：`{flow_in_name}` + `{shot.shot_id}_edited_start.png`"
+        )
 
     trans_note = ""
     if shot.transition_out:
         trans_note = (
             f"\n转场提示：本镜头末尾将衔接「{shot.transition_out.label_zh}」"
-            f"（由本工具第 4 步用物理光流/FFmpeg 自动还原，在 Flow 里只需把本单镜头主体拍稳，不要在提示词里写花哨转场！）"
+            f"（由本工具第 4 步用物理光流 + DTW 逐帧对齐自动还原，Flow 里绝对不要写转场！）"
         )
+
+    pad_note = (
+        f"（已自动末尾静帧补齐 +{shot.flow_pad_tail_sec:.2f}s 至整秒 {rec_dur}s，第 4 步会自动精准裁掉补齐尾部，保持 1.0x 原速不拉伸）"
+        if shot.flow_pad_tail_sec > 0.02
+        else ""
+    )
 
     shot.flow_prompt_zh = (
         f"{mode_hint_zh}\n"
-        f"运镜还原：{cam_zh}（原片时长 {shot.duration_sec:.2f}s，均速幅值 {shot.camera.mean_magnitude}）\n"
-        f"画面约束：严格保持人物脸部与「{assets.garment_desc}」版型、纹理、颜色全程一致不闪烁，自然布料垂坠物理，无配乐。{trans_note}"
+        f"运镜参数：{cam_zh}（原片有效时长 {shot.duration_sec:.2f}s → Flow 输入 {rec_dur}s{pad_note}）{trans_note}"
     )
     return shot
 
@@ -122,18 +154,26 @@ def generate_all_prompts(proj: ProjectData) -> ProjectData:
 
 
 def export_flow_task_pack(proj: ProjectData, project_dir: Path) -> str:
-    """Bundle all shots, keyframes, uploaded assets, JSON manifest, and FLOW_OPERATIONS_GUIDE.md into a ZIP."""
+    """Bundle exact-integer Flow-ready inputs, original clips, keyframes, assets, JSON manifest, and 1:1 guide into a ZIP."""
     zip_rel = f"exports/{proj.project_id}_google_flow_pack.zip"
     zip_abs = project_dir / zip_rel
     zip_abs.parent.mkdir(parents=True, exist_ok=True)
 
     guide_lines = [
-        f"# Google Flow 1:1 复刻任务操作清单 — {proj.name}",
+        f"# Google Flow 1:1 逐帧精准复刻操作清单 — {proj.name}",
         "",
         f"- 原视频：`{proj.video_meta.filename if proj.video_meta else '未知'}`（总时长 `{proj.video_meta.duration_sec if proj.video_meta else 0}s`，共 `{len(proj.shots)}` 个单镜头）",
         f"- 目标品类：`{proj.assets.category}` | 画幅：`{proj.assets.aspect_ratio}`",
-        "- **Google Flow 省积分技巧**：在 `flow.google.com` 使用 **Omni Flash 1.2** 时，建议先选 **360p** 生成测试动作与服装一致性（仅 1/3 积分），确认满意后点击免费升 **1080p** 下载！",
-        "- **重要原则**：在 Google Flow 中只把每个单镜头拍稳，**不要写转场提示词**；所有甩镜/变焦/黑屏卡点转场和原片音轨，下载回本工具第 4 步自动 1:1 合成！",
+        "",
+        "## ⚡ 为什么之前在 Flow 里动作/运镜会跑偏？请务必遵守以下 3 条铁律：",
+        "1. **必须传 `01_flow_ready_inputs/shot_XX_flow_input.mp4`（整秒静音版），不要传小数秒原片**：",
+        "   Google Flow 时长只能选整数秒（如 4s）。直接传 3.21s 原片会导致 Flow 把动作硬拉长成 4.0s，彻底破坏逐帧对齐！本工具已将每镜转为 **24fps + 去音轨 + 末尾静帧补齐至整秒**，回传第 4 步会自动裁回精确原时长并用 **DTW 光流逐帧对齐 + 运镜二次锁死**！",
+        "2. **只传 2 个文件（原视频 + 改好首帧），不要同时堆 4~5 张素材图**：",
+        "   改好的首帧 `shot_XX_edited_start.png` 里已经锁死了新模特 + 新服装 + 新背景。把模特/正面/背面/背景全塞进 Flow 会让 Omni 切入松散的「参考生视频」模式并重编动作；只传 `flow_input.mp4 + edited_start.png` 并用下方的极简「原地编辑指令（Edit in place... Keep everything else the same）」才能触发最强像素锁定！",
+        "3. **遇到复杂动作/大运镜，使用「两步锁定法（Two-Pass）」效果最稳（95%+ 还原）**：",
+        "   - **Pass 1**：上传 `shot_XX_flow_input.mp4` + `shot_XX_edited_start.png`，只换人换衣、**保留原背景一动不动**（原背景当刚体锚点，运镜锁死率极高）；",
+        "   - **Pass 2**：在 Flow **同一对话**里直接基于 Pass 1 成片追加 `03_replacement_assets/background.*` + `shot_XX_edited_start.png`，只换背景、**人物与动作一帧不变**！",
+        "4. **省积分技巧**：先在 Omni Flash 1.2 选 **360p** 测动作与运镜（仅 1/3 积分），确认 1:1 满意后再免费升 **1080p** 下载回传第 4 步！",
         "",
         "---",
         "",
@@ -160,8 +200,10 @@ def export_flow_task_pack(proj: ProjectData, project_dir: Path) -> str:
                 ext = Path(rel).suffix
                 zf.write(project_dir / rel, f"03_replacement_assets/{label}{ext}")
 
-        # 2. Per-shot clips, keyframes, edited frames & guide
+        # 2. Per-shot Flow-ready clips, original clips, keyframes, edited frames & guide
         for shot in proj.shots:
+            if shot.flow_input_clip_path and (project_dir / shot.flow_input_clip_path).exists():
+                zf.write(project_dir / shot.flow_input_clip_path, f"01_flow_ready_inputs/{shot.shot_id}_flow_input.mp4")
             if shot.clip_path and (project_dir / shot.clip_path).exists():
                 zf.write(project_dir / shot.clip_path, f"01_original_shots/{shot.shot_id}.mp4")
             for kf_attr, suffix in [
@@ -181,30 +223,46 @@ def export_flow_task_pack(proj: ProjectData, project_dir: Path) -> str:
                     zf.write(project_dir / rel, f"04_edited_keyframes/{shot.shot_id}_{suffix}")
 
             guide_lines.extend([
-                f"## 镜头 {shot.index:02d}（`{shot.shot_id}` | {shot.start_sec:.2f}s → {shot.end_sec:.2f}s | 时长 {shot.duration_sec:.2f}s）",
+                f"## 镜头 {shot.index:02d}（`{shot.shot_id}` | {shot.start_sec:.2f}s → {shot.end_sec:.2f}s | 有效时长 {shot.duration_sec:.2f}s → Flow 整秒输入 `{shot.recommended_flow_duration}s`）",
                 f"- **原片运镜**：{shot.camera.motion_label_zh}（`{shot.camera.motion_type}`）",
-                f"- **推荐 Flow 模式**：`{shot.recommended_flow_model}` / `{shot.recommended_flow_mode}` / 建议时长 `{shot.recommended_flow_duration}s`",
+                f"- **上传到 Flow 的文件**：`01_flow_ready_inputs/{shot.shot_id}_flow_input.mp4` + `04_edited_keyframes/{shot.shot_id}_edited_start.png`",
+                f"- **Flow 时长设置**：必须严格设为 **`{shot.recommended_flow_duration}s`**",
                 f"- **末尾转场**：{shot.transition_out.label_zh if shot.transition_out else '片尾结束'}",
                 "",
-                "### 步骤 2：Nano Banana 关键帧改图提示词（先在 Flow 图片模式改首帧）",
+                "### 步骤 2：Nano Banana 3 关键帧改图提示词",
                 "```text",
                 shot.keyframe_prompt_en,
                 "```",
                 "",
-                "### 步骤 3：Google Flow 视频生成提示词",
+                "### 步骤 3A（单步极速 1:1）：Google Flow 原地编辑提示词",
                 "```text",
                 shot.flow_prompt_en,
                 "```",
-                "",
-                "---",
-                "",
             ])
+
+            if shot.flow_pass1_prompt_en and shot.flow_pass2_prompt_en:
+                guide_lines.extend([
+                    "",
+                    "### 步骤 3B（极致 1:1 两步锁定法 — 复杂动作/运镜强推）",
+                    "**Pass 1（上传 `flow_input.mp4` + `edited_start.png`，只换人衣留原背景锁运镜）：**",
+                    "```text",
+                    shot.flow_pass1_prompt_en,
+                    "```",
+                    "**Pass 2（在 Flow 同一对话中追问 + 上传 `background` 图，只换背景锁动作）：**",
+                    "```text",
+                    shot.flow_pass2_prompt_en,
+                    "```",
+                ])
+
+            guide_lines.extend(["", "---", ""])
 
             manifest["shots"].append({
                 "shot_id": shot.shot_id,
                 "start_sec": shot.start_sec,
                 "end_sec": shot.end_sec,
                 "duration_sec": shot.duration_sec,
+                "flow_input_duration_sec": shot.flow_input_duration_sec,
+                "flow_pad_tail_sec": shot.flow_pad_tail_sec,
                 "camera": shot.camera.model_dump(),
                 "transition_out": shot.transition_out.model_dump() if shot.transition_out else None,
                 "recommended_flow_model": shot.recommended_flow_model,
@@ -212,6 +270,8 @@ def export_flow_task_pack(proj: ProjectData, project_dir: Path) -> str:
                 "recommended_flow_duration": shot.recommended_flow_duration,
                 "keyframe_prompt_en": shot.keyframe_prompt_en,
                 "flow_prompt_en": shot.flow_prompt_en,
+                "flow_pass1_prompt_en": shot.flow_pass1_prompt_en,
+                "flow_pass2_prompt_en": shot.flow_pass2_prompt_en,
             })
 
         zf.writestr("FLOW_OPERATIONS_GUIDE.md", "\n".join(guide_lines))

@@ -367,7 +367,9 @@ function renderStep3() {
               ${qaBadge}
             </div>
             <div class="inline-actions">
-              <a class="btn btn-secondary btn-sm" href="${fileUrl(s.clip_path)}" download="${s.shot_id}.mp4">⬇️ 下载原单镜头</a>
+              ${s.flow_input_clip_path
+                ? `<a class="btn btn-accent btn-sm" href="${fileUrl(s.flow_input_clip_path)}" download="${s.shot_id}_flow_input.mp4">⬇️ 下载 Flow 整秒静音片 (${s.flow_input_duration_sec}s)</a>`
+                : `<a class="btn btn-secondary btn-sm" href="${fileUrl(s.clip_path)}" download="${s.shot_id}.mp4">⬇️ 下载原单镜头</a>`}
               ${s.edited_start_frame_path
                 ? `<a class="btn btn-secondary btn-sm" href="${fileUrl(s.edited_start_frame_path)}" download="${s.shot_id}_edited_start.png">⬇️ 下载改后首帧</a>`
                 : ""}
@@ -397,9 +399,11 @@ function renderStep3() {
             <div>
               <div class="prompt-zh-note">${escapeHtml(s.flow_prompt_zh)}</div>
               <textarea class="prompt-area" id="flow-prompt-${s.shot_id}">${escapeHtml(s.flow_prompt_en)}</textarea>
-              <div class="inline-actions">
-                <button class="btn btn-primary btn-sm" onclick="apiGenerateShotVideo('${s.shot_id}')">🎬 API 一键生成此镜头</button>
-                <button class="btn btn-accent btn-sm" onclick="copyText(document.getElementById('flow-prompt-${s.shot_id}').value, 'Google Flow 视频提示词')">📋 复制 Flow 提示词</button>
+              <div class="inline-actions" style="flex-wrap:wrap;">
+                <button class="btn btn-primary btn-sm" onclick="apiGenerateShotVideo('${s.shot_id}')">🎬 API 一键生成</button>
+                <button class="btn btn-accent btn-sm" onclick="copyText(document.getElementById('flow-prompt-${s.shot_id}').value, '单步原地编辑提示词')">📋 复制单步编辑提示词</button>
+                ${s.flow_pass1_prompt_en ? `<button class="btn btn-secondary btn-sm" onclick="copyShotTwoPass('${s.shot_id}', 1)">🔒 复制两步法 Pass 1（先换人衣留原背景）</button>` : ""}
+                ${s.flow_pass2_prompt_en ? `<button class="btn btn-secondary btn-sm" onclick="copyShotTwoPass('${s.shot_id}', 2)">🌆 复制两步法 Pass 2（同对话换背景）</button>` : ""}
                 <button class="btn btn-secondary btn-sm" onclick="savePromptEdit('${s.shot_id}', 'flow')">保存修改</button>
               </div>
             </div>
@@ -408,6 +412,13 @@ function renderStep3() {
       `;
     })
     .join("");
+}
+
+function copyShotTwoPass(shotId, passNum) {
+  const s = (currentProject?.shots || []).find((x) => x.shot_id === shotId);
+  if (!s) return;
+  const txt = passNum === 1 ? s.flow_pass1_prompt_en : s.flow_pass2_prompt_en;
+  copyText(txt || "", passNum === 1 ? "两步锁定法 Pass 1 提示词" : "两步锁定法 Pass 2 提示词");
 }
 
 async function apiGenerateShotVideo(shotId) {
@@ -470,7 +481,9 @@ function renderStep4() {
   const p = currentProject;
   const rs = p.render_settings;
   document.getElementById("renderAudioMode").value = rs.audio_mode;
-  document.getElementById("renderTimingMode").value = rs.timing_mode;
+  document.getElementById("renderTimingMode").value = rs.timing_mode || "motion_dtw";
+  const lockCamEl = document.getElementById("renderLockCamera");
+  if (lockCamEl) lockCamEl.checked = rs.lock_camera_trajectory !== false;
   document.getElementById("renderFps").value = String(rs.target_fps);
   document.getElementById("renderPreserveTransitions").checked = rs.preserve_transitions;
   document.getElementById("renderSideBySide").checked = rs.add_side_by_side;
@@ -486,7 +499,7 @@ function renderStep4() {
             <th>镜头</th>
             <th>原片运镜 / 末尾转场</th>
             <th>素材状态</th>
-            <th>运镜还原度</th>
+            <th>运镜还原 / 节拍偏移</th>
             <th>锚点一致性</th>
             <th>质检建议 &amp; VLM 视觉评估</th>
           </tr>
@@ -496,7 +509,10 @@ function renderStep4() {
             const status = s.generated_clip_path
               ? `<span class="badge badge-pass">已生成/回传</span>`
               : `<span class="badge badge-muted">未生成（暂用原片占位）</span>`;
-            const camScore = s.qa.checked ? `<strong>${s.qa.camera_fidelity_score}</strong> / 100` : "-";
+            const offsetStr = s.qa.checked && typeof s.qa.timing_offset_ms === "number"
+              ? `<br/><span class="hint">节拍偏移 ${s.qa.timing_offset_ms >= 0 ? "+" : ""}${s.qa.timing_offset_ms}ms</span>`
+              : "";
+            const camScore = s.qa.checked ? `<strong>${s.qa.camera_fidelity_score}</strong> / 100${offsetStr}` : "-";
             const ancScore = s.qa.checked ? `<strong>${s.qa.visual_anchor_score}</strong> / 100` : "-";
             let notes = s.qa.checked
               ? (s.qa.issues.length ? s.qa.issues.join("；") : "✅ 各项指标达标，可直接合成")
@@ -731,6 +747,7 @@ document.addEventListener("DOMContentLoaded", () => {
         body: JSON.stringify({
           audio_mode: document.getElementById("renderAudioMode").value,
           timing_mode: document.getElementById("renderTimingMode").value,
+          lock_camera_trajectory: document.getElementById("renderLockCamera")?.checked ?? true,
           target_fps: Number(document.getElementById("renderFps").value),
           preserve_transitions: document.getElementById("renderPreserveTransitions").checked,
           add_side_by_side: document.getElementById("renderSideBySide").checked,
