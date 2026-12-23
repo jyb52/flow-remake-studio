@@ -586,6 +586,7 @@ class HualunEditFrameRequest(BaseModel):
 
 class HualunGenerateVideoRequest(BaseModel):
     model: str = "Omni 1.2 Flash"
+    mode: Literal["ingredients", "frames"] = "ingredients"
     resolution: Literal["360", "720"] = "360"
     output_resolution: Literal["360", "720", "1080"] = "720"
     max_credits: int = 60
@@ -643,6 +644,7 @@ def api_hualun_generate_video(project_id: str, shot_id: str, req: HualunGenerate
             shot=shot,
             project_dir=pdir,
             model=req.model,
+            mode=req.mode,
             resolution=req.resolution,
             output_resolution=req.output_resolution,
             max_credits=req.max_credits,

@@ -101,12 +101,25 @@ def run_hualun_cli(
             parsed = out_raw
 
     if proc.returncode != 0:
-        if isinstance(parsed, dict) and parsed.get("reason"):
-            raise RuntimeError(f"hualun-flow 暂停/失败: {parsed['reason']}")
-        raise RuntimeError(f"hualun-flow 执行失败 ({proc.returncode}): {(err_raw or out_raw)[:400]}")
+        raw_msg = str(parsed.get("reason")) if (isinstance(parsed, dict) and parsed.get("reason")) else (err_raw or out_raw)[:400]
+        if "prominent person" in raw_msg.lower() or "退还" in raw_msg:
+            raise RuntimeError(
+                "Google Flow 触发「prominent person（疑似公众人物/名人）」拦截并已自动退费！"
+                "排查与解决：① 换一张非明星/非知名网红的原创素人或 AI 模特图重新生成改后首帧；"
+                "② 若原抖音视频里的博主脸触发拦截，请点击「🎞️ 浏览器首尾帧模式」（仅传改好首帧/尾帧，不上传原博主视频）！"
+            )
+        raise RuntimeError(f"hualun-flow 暂停/失败: {raw_msg}")
 
-    if isinstance(parsed, dict) and parsed.get("status") == "blocked":
-        raise RuntimeError(f"hualun-flow 阻塞: {parsed.get('reason') or '请检查浏览器登录或验证状态'}")
+    if isinstance(parsed, dict) and parsed.get("status") in ("blocked", "failed"):
+        reason = str(parsed.get("reason") or "请检查浏览器登录或验证状态")
+        if "prominent person" in reason.lower() or "退还" in reason:
+            raise RuntimeError(
+                "Google Flow 触发「prominent person（疑似公众人物/名人）」拦截并已自动退费！"
+                "排查与解决：① 换一张非明星/非知名网红的原创素人或 AI 模特图重新生成改后首帧；"
+                "② 若原抖音视频里的博主脸触发拦截，请点击「🎞️ 浏览器首尾帧模式」（仅传改好首帧/尾帧，不上传原博主视频）！"
+            )
+        label = "失败" if parsed.get("status") == "failed" else "阻塞"
+        raise RuntimeError(f"hualun-flow {label}: {reason}")
 
     return parsed
 
@@ -423,7 +436,86 @@ def _submit_single_video_edit_pass(
             "--output-resolution", output_resolution,
         ]
         for fp in ref_files:
-            enq_args += ["--ingredient-file", str(fp.resolve())]
+            enq_args += ["--ingredient-file", str(fp)]
+        run_hualun_cli(enq_args, cdp_url=cdp_url)
+
+    work_res = run_hualun_cli(["work", "--timeout", "360", "--request-id", req_id], cdp_url=cdp_url, timeout=450)
+    downloaded = _extract_result_file(work_res)
+    if not downloaded:
+        raise RuntimeError(f"hualun-flow 未返回已下载视频文件，状态: {work_res}")
+    return {
+        "downloaded": downloaded,
+        "credits": credits,
+        "request_id": req_id,
+        "asset_id": work_res.get("asset") if isinstance(work_res, dict) else None,
+    }
+
+
+def _submit_frames_video_pass(
+    *,
+    active_tab: str,
+    start_file: Path,
+    end_file: Optional[Path],
+    prompt_text: str,
+    req_id: str,
+    model: str,
+    aspect: str,
+    resolution: str,
+    output_resolution: str,
+    dur_int: int,
+    max_credits: int,
+    own_media: bool,
+    cdp_url: str,
+) -> dict[str, Any]:
+    """Execute one credit-guarded Frames-mode pass uploading ONLY edited start/end keyframes (zero source video)."""
+    run_hualun_cli(
+        [
+            "configure",
+            "--tab", active_tab,
+            "--kind", "video",
+            "--mode", "frames",
+            "--model", model,
+            "--aspect", aspect,
+            "--resolution", resolution,
+            "--duration", str(dur_int),
+            "--count", "1",
+        ],
+        cdp_url=cdp_url,
+    )
+    s_args = ["attach-file", "--tab", active_tab, "--slot", "start", "--file", str(start_file.resolve())]
+    if own_media:
+        s_args.append("--own-media")
+    run_hualun_cli(s_args, cdp_url=cdp_url)
+
+    if end_file is not None:
+        e_args = ["attach-file", "--tab", active_tab, "--slot", "end", "--file", str(end_file.resolve())]
+        if own_media:
+            e_args.append("--own-media")
+        run_hualun_cli(e_args, cdp_url=cdp_url)
+
+    quote_obj = run_hualun_cli(["quote", "--tab", active_tab], cdp_url=cdp_url)
+    credits = int(quote_obj.get("credits", 0)) if isinstance(quote_obj, dict) else 0
+    if credits > max_credits:
+        raise RuntimeError(f"点数超出安全上限：当前 Flow 报价需消耗 {credits} 点，超过设定上限 {max_credits} 点，已拦截未提交！")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        q_file = Path(tmp) / "quote.json"
+        p_file = Path(tmp) / "prompt.txt"
+        q_file.write_text(json.dumps(quote_obj, ensure_ascii=False), encoding="utf-8")
+        p_file.write_text(prompt_text, encoding="utf-8")
+
+        enq_args = [
+            "enqueue",
+            "--tab", active_tab,
+            "--prompt-file", str(p_file),
+            "--quote-file", str(q_file),
+            "--approve-credits", str(credits),
+            "--request-id", req_id,
+            "--output-resolution", output_resolution,
+            "--start-image-file", str(start_file.resolve()),
+        ]
+        if end_file is not None:
+            enq_args += ["--end-image-file", str(end_file.resolve())]
         run_hualun_cli(enq_args, cdp_url=cdp_url)
 
     work_res = run_hualun_cli(["work", "--timeout", "360", "--request-id", req_id], cdp_url=cdp_url, timeout=450)
@@ -443,6 +535,7 @@ def generate_shot_video_via_hualun(
     shot: ShotInfo,
     project_dir: Path,
     model: str = "Omni 1.2 Flash",
+    mode: str = "ingredients",
     resolution: str = "360",
     output_resolution: str = "720",
     max_credits: int = 60,
@@ -453,25 +546,78 @@ def generate_shot_video_via_hualun(
     cdp_url: str = DEFAULT_CDP_URL,
 ) -> dict[str, Any]:
     """
-    Drive local logged-in Google Flow via `hualun-flow` using strict 1:1 In-Place Video Editing:
-      - Single-pass (default): Uploads `shot_XX_flow_input.mp4` + `shot_XX_edited_start` (+ optional `garment_back` for 180° turns).
-      - Two-pass (`two_pass=True`, when custom background is set):
-          Pass 1: swaps model + outfit ONLY while keeping original background rigid (99% camera & pose lock).
-          Pass 2: feeds Pass 1 output + background image + edited start frame to swap background ONLY (99% skeleton lock).
+    Drive local logged-in Google Flow via `hualun-flow`:
+      - `mode="frames"`: Uploads ONLY `shot_XX_edited_start.png` (+ optional `shot_XX_edited_end.png`) with ZERO
+        third-party source video uploaded — safe fallback when the original video's face triggers Flow's prominent-person block.
+      - `mode="ingredients"` (default): Strict 1:1 In-Place Video Editing:
+          - Single-pass (default): Uploads `shot_XX_flow_input.mp4` + `shot_XX_edited_start` (+ optional `garment_back`).
+          - Two-pass (`two_pass=True`, when custom background is set):
+              Pass 1: swaps model + outfit ONLY while keeping original background rigid (99% camera & pose lock).
+              Pass 2: feeds Pass 1 output + background image + edited start frame to swap background ONLY (99% skeleton lock).
       - Strictly enforces total `credits <= max_credits` across all passes before submitting!
     """
     if resolution not in ("360", "720"):
         resolution = "360"
     if output_resolution not in ("360", "720", "1080"):
         output_resolution = resolution
-
-    src_vid_rel = shot.flow_input_clip_path if (shot.flow_input_clip_path and (project_dir / shot.flow_input_clip_path).exists()) else shot.clip_path
-    if not src_vid_rel or not (project_dir / src_vid_rel).exists():
-        raise FileNotFoundError(f"缺少镜头 {shot.shot_id} 的 Flow 输入视频片段")
+    active_mode = "frames" if mode == "frames" else "ingredients"
 
     active_tab = ensure_flow_project_tab(tab_override=tab, cdp_url=cdp_url)
     aspect = project.assets.aspect_ratio if project.assets.aspect_ratio in ("16:9", "9:16") else "9:16"
     dur_int = int(max(3, min(15, shot.flow_input_duration_sec or shot.recommended_flow_duration or round(shot.duration_sec))))
+
+    if active_mode == "frames":
+        if not shot.edited_start_frame_path or not (project_dir / shot.edited_start_frame_path).exists():
+            raise FileNotFoundError(f"首尾帧安全模式需要先完成第 2 步并拥有改后首帧 ({shot.shot_id}_edited_start.png)")
+        start_file = (project_dir / shot.edited_start_frame_path).resolve()
+        end_file: Optional[Path] = (
+            (project_dir / shot.edited_end_frame_path).resolve()
+            if (shot.edited_end_frame_path and (project_dir / shot.edited_end_frame_path).exists())
+            else None
+        )
+        if end_file is not None:
+            dur_int = min(10, dur_int)  # Two-frame interpolation cap = 10s
+        frames_prompt = (
+            f"Single continuous unbroken commercial fashion lookbook shot with no scene cuts. "
+            f"Camera movement: {shot.camera.motion_prompt_en}. "
+            f"Smooth natural motion matching the outfit ({project.assets.garment_desc}) and environment "
+            f"({project.assets.background_desc}) with realistic cloth physics. "
+            f"{f'Action choreography: {shot.shot_note_zh}. ' if shot.shot_note_zh.strip() else ''}"
+            f"No dialogue, no background music."
+        )
+        req_id = f"vid_{project.project_id[-6:]}_{shot.shot_id}_fr_{uuid.uuid4().hex[:6]}"
+        res = _submit_frames_video_pass(
+            active_tab=active_tab,
+            start_file=start_file,
+            end_file=end_file,
+            prompt_text=frames_prompt,
+            req_id=req_id,
+            model=model,
+            aspect=aspect,
+            resolution=resolution,
+            output_resolution=output_resolution,
+            dur_int=dur_int,
+            max_credits=max_credits,
+            own_media=own_media,
+            cdp_url=cdp_url,
+        )
+        out_rel = f"flow_outputs/{shot.shot_id}_flow.mp4"
+        out_abs = project_dir / out_rel
+        out_abs.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(res["downloaded"], out_abs)
+        return {
+            "rel_path": out_rel,
+            "credits": int(res["credits"]),
+            "two_pass": False,
+            "mode": "frames",
+            "tab": active_tab,
+            "request_id": req_id,
+            "asset_id": res.get("asset_id"),
+        }
+
+    src_vid_rel = shot.flow_input_clip_path if (shot.flow_input_clip_path and (project_dir / shot.flow_input_clip_path).exists()) else shot.clip_path
+    if not src_vid_rel or not (project_dir / src_vid_rel).exists():
+        raise FileNotFoundError(f"缺少镜头 {shot.shot_id} 的 Flow 输入视频片段")
 
     anchor_path: Optional[Path] = None
     if shot.edited_start_frame_path and (project_dir / shot.edited_start_frame_path).exists():

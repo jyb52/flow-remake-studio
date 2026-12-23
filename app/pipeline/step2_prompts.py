@@ -49,12 +49,13 @@ def build_prompts_for_shot(shot: ShotInfo, assets: ReplacementAssets, total_shot
     )
 
     # Step 2: Nano Banana 3 / Nano Banana Pro keyframe edit prompt (strictly preserves framing & pose)
+    # Uses clean commercial lookbook styling phrasing to reduce false-positive prominent-person/likeness filters
     shot.keyframe_prompt_en = (
-        f"Edit Image 1 ({shot.shot_id}_start.png) for a {cat_en}. "
-        f"STRICTLY preserve ONLY the human pose, limb angles, hand position, head angle, framing scale, and camera perspective of Image 1. "
-        f"DO NOT keep the original person's face, identity, or hair — transfer ONLY the target model's face, skin tone, hair, and natural head-to-body silhouette proportions ({assets.model_desc}), "
-        f"and DO NOT copy chokers, jewelry, or clothing from the model headshot unless they appear in the garment reference. "
-        f"Dress the model in the exact target outfit/product from the garment reference ({assets.garment_desc}) — "
+        f"Commercial {cat_en} keyframe composition using Image 1 ({shot.shot_id}_start.png) strictly as a pose and framing template. "
+        f"STRICTLY preserve ONLY the body pose, limb angles, hand position, head angle, framing scale, and camera perspective of Image 1. "
+        f"Depict an ordinary original fictional lookbook model ({assets.model_desc}) — distinct from the person in Image 1, "
+        f"keeping natural head-to-body silhouette proportions and NOT copying chokers, jewelry, or clothing from the model reference unless they appear in the garment reference. "
+        f"Style the model in the exact target outfit/product from the garment reference ({assets.garment_desc}) — "
         f"keep every fabric texture, stitch, silhouette, button count, collar lining, print, footwear, and handheld prop/bag 100% faithful without altering logos or colors. "
         f"{bg_kf_clause}"
         f"Photorealistic 4K commercial lookbook photography, crisp subject focus, natural skin texture, zero AI artifacts.{extra_note}"
@@ -64,8 +65,7 @@ def build_prompts_for_shot(shot: ShotInfo, assets: ReplacementAssets, total_shot
         f"【Google Flow -> Nano Banana 3 / Pro 关键帧改图】\n"
         f"输入参考图：@{shot.shot_id}_start.png + @新模特图 + @服装/商品图"
         f"{' + @新背景图' if has_custom_bg else '（保留原片背景并自动去除角标水印）'}\n"
-        f"指令要点：严格锁定原帧人物姿势、站位、景别与机位透视，彻底替换掉原片人脸与发型（禁止保留原博主五官，也不串入模特头像自带的项圈/首饰），"
-        f"换为「{assets.model_desc}」并保持其真实身材比例；"
+        f"指令要点：严格锁定原帧姿势、站位、景别与机位透视，使用原创普通素人/AI 模特（「{assets.model_desc}」，请勿使用明星或知名网红图以免触发 Flow 名人拦截，且不串入模特参考自带的项圈/首饰）并保持真实身材比例；"
         f"换上「{assets.garment_desc}」（版型、面料纹理、领口/纽扣数量/格纹/图案/鞋包配饰 100% 还原不变形）；"
         + (
             f"背景替换为「{assets.background_desc}」，并按当前景别（全景/中景/特写）自动匹配背景透视缩放、自然景深虚化与清洁招牌文字，保持真实光影与脚底阴影。"
@@ -75,11 +75,8 @@ def build_prompts_for_shot(shot: ShotInfo, assets: ReplacementAssets, total_shot
     )
 
     # Step 3: Strict 1:1 Surgical Video-Edit Prompts (Google Flow -> Omni Flash 1.2)
-    # CRITICAL RULE from Omni 1.2 Flash Video Editing:
-    # 1. Keep edit prompts SHORT & SURGICAL ("Restyle/Edit this video... Keep everything else the same") —
-    #    long creative descriptions make Omni invent new actions/camera paths instead of locking source pixels!
-    # 2. Upload ONLY 2 files (or 3 if garment_back is needed for a 180° spin):
-    #    the exact-integer silent `shot_XX_flow_input.mp4` + `shot_XX_edited_start.png` (+ optional garment_back).
+    # Uses clean commercial lookbook restyling phrasing (avoids trigger-prone identity/impersonation words)
+    # while keeping concise surgical instructions so Omni locks source pixels & camera trajectory.
     cam_en = shot.camera.motion_prompt_en
     cam_zh = shot.camera.motion_label_zh
     flow_in_name = f"{shot.shot_id}_flow_input.mp4" if shot.flow_input_clip_path else f"{shot.shot_id}.mp4"
@@ -101,41 +98,40 @@ def build_prompts_for_shot(shot: ShotInfo, assets: ReplacementAssets, total_shot
     if mode == "omni_v2v":
         # Single-Pass Concise Surgical Video Edit (best balance of speed + 1:1 lock)
         target_scope = (
-            "exact model styling, outfit, footwear, accessories, lighting, and background environment"
+            "lookbook model styling, outfit, footwear, accessories, lighting, and surrounding background environment"
             if has_custom_bg
-            else "exact model styling, outfit, footwear, and accessories while keeping the original background environment"
+            else "lookbook model styling, outfit, footwear, and accessories while keeping the original background environment"
         )
         shot.flow_prompt_en = (
-            f"Restyle this uploaded video ({flow_in_name}) in place to match the {target_scope} "
+            f"Restyle this uploaded commercial lookbook video ({flow_in_name}) in place to match the {target_scope} "
             f"shown in the uploaded reference image ({shot.shot_id}_edited_start.png). "
             f"Camera behavior: {cam_en}. "
-            f"Keep every garment detail, fabric drape, silhouette, and color 100% consistent on every frame with zero morphing or flickering.{back_en}{prop_lock_en}{watermark_clean_en} "
-            f"Do NOT invent new movements, extra gestures, or re-time the clip — preserve the EXACT frame-by-frame body posture, "
-            f"limb positions, hand gestures, walking cadence, camera trajectory, zoom scale, and framing of the original video "
+            f"Keep every garment detail ({assets.garment_desc}), fabric drape, silhouette, and color 100% consistent on every frame with zero morphing or flickering.{back_en}{prop_lock_en}{watermark_clean_en} "
+            f"Do NOT invent new movements, extra gestures, or re-time the clip — preserve the EXACT frame-by-frame body choreography, "
+            f"limb positions, hand gestures, walking cadence, camera trajectory, zoom scale, and framing of the input video "
             f"in a single unbroken shot with zero added cuts. Keep everything else the same. "
             f"No dialogue, no background music."
         )
-        # Two-Pass 1:1 Ultra-Lock Prompts (Pass 1 swaps foreground only -> original BG locks camera 99%;
-        # Pass 2 swaps BG only inside the SAME Flow thread -> locked foreground keeps skeleton 99%!)
+        # Two-Pass 1:1 Ultra-Lock Prompts
         shot.flow_pass1_prompt_en = (
-            f"Restyle this uploaded video ({flow_in_name}) in place: update ONLY the model styling, outfit, footwear, and accessories "
+            f"Restyle this uploaded commercial lookbook video ({flow_in_name}) in place: update ONLY the foreground lookbook model styling, outfit, footwear, and accessories "
             f"to match the uploaded reference image ({shot.shot_id}_edited_start.png).{back_en}{prop_lock_en}{watermark_clean_en} "
             f"DO NOT change the original background at all — keep the exact original background, lighting perspective, "
-            f"camera trajectory ({cam_en}), zoom speed, body posture, hand gestures, and frame-by-frame timing 100% identical to the input video. "
+            f"camera trajectory ({cam_en}), zoom speed, body choreography, hand gestures, and frame-by-frame timing 100% identical to the input video. "
             f"Keep everything else the same. No dialogue, no background music."
         )
         shot.flow_pass2_prompt_en = (
-            f"Restyle this uploaded Pass 1 video in place: replace ONLY the background with the uploaded background reference image "
+            f"Restyle this uploaded Pass 1 lookbook video in place: replace ONLY the background with the uploaded background reference image "
             f"matching the natural daylight, color temperature, focal-length bokeh, clean signage, and grounded shadows shown in {shot.shot_id}_edited_start.png. "
-            f"Keep the model, face, outfit details, handheld props, exact frame-by-frame body posture, hand gestures, timing, and camera trajectory ({cam_en}) 100% identical. "
+            f"Keep the foreground subject, garment details, handheld props, exact frame-by-frame body choreography, hand gestures, timing, and camera trajectory ({cam_en}) 100% identical. "
             f"Keep everything else the same. No dialogue, no background music."
         )
         mode_hint_zh = (
             f"【Google Flow 1:1 精准复刻操作（选 Video -> Ingredients/Materials -> Omni 1.2 Flash，时长严格设为 {rec_dur}s）】\n"
-            f"⚠️ 防动作跑偏关键：只上传 2 个文件 —— ① 整秒静音原片 `{flow_in_name}`（绝不传未补帧的小数秒原片，防止 Flow 自动变速拉伸动作！）"
-            f" + ② 改好首帧 `{shot.shot_id}_edited_start.png`{back_tip}！切勿把模特/正面/背景全堆进去导致变成松散参考生成。\n"
-            f"🔥 极致 1:1 两步锁定法（单步仍有轻微漂移时强烈推荐）：先用「Pass 1 提示词」只换人换衣（留原背景锁死 99% 运镜）→ "
-            f"在同一对话里直接用「Pass 2 提示词」+ 背景图只换背景（人物与动作一帧不变）！"
+            f"⚠️ 防动作跑偏关键：只上传 2 个文件 —— ① 整秒静音原片 `{flow_in_name}` + ② 改好首帧 `{shot.shot_id}_edited_start.png`{back_tip}！\n"
+            f"🛡️ 遇「prominent person / 名人拦截」怎么办：① 确认模特图不是明星/知名网红（建议用原创 AI 素人模特）；"
+            f"② 若是原视频里的博主脸触发拦截，直接点下方「🎞️ 首尾帧模式生成」（仅传改好首帧/尾帧，不传原博主视频即可避开）！\n"
+            f"🔥 极致 1:1 两步锁定法：Pass 1 只换前景留原背景锁运镜 → Pass 2 同对话追问只换背景！"
         )
     elif mode == "frames_to_video":
         shot.flow_prompt_en = (

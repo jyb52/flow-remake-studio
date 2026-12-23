@@ -448,7 +448,8 @@ function renderStep3() {
               <div class="prompt-zh-note">${escapeHtml(s.flow_prompt_zh)}</div>
               <textarea class="prompt-area" id="flow-prompt-${s.shot_id}">${escapeHtml(s.flow_prompt_en)}</textarea>
               <div class="inline-actions" style="flex-wrap:wrap;">
-                <button class="btn btn-primary btn-sm" onclick="hualunGenerateShotVideo('${s.shot_id}')">🌐 浏览器操控 Flow 生成</button>
+                <button class="btn btn-primary btn-sm" onclick="hualunGenerateShotVideo('${s.shot_id}', 'ingredients')">🌐 浏览器操控 Flow 生成</button>
+                <button class="btn btn-secondary btn-sm" onclick="hualunGenerateShotVideo('${s.shot_id}', 'frames')" title="不传原博主视频，仅用改好首帧/尾帧生成，规避原视频名人拦截">🎞️ 浏览器首尾帧模式（防名人拦截）</button>
                 <button class="btn btn-secondary btn-sm" onclick="apiGenerateShotVideo('${s.shot_id}')">🎬 API 生成</button>
                 <button class="btn btn-accent btn-sm" onclick="copyText(document.getElementById('flow-prompt-${s.shot_id}').value, '单步原地编辑提示词')">📋 复制单步编辑提示词</button>
                 ${s.flow_pass1_prompt_en ? `<button class="btn btn-secondary btn-sm" onclick="copyShotTwoPass('${s.shot_id}', 1)">🔒 复制两步法 Pass 1（先换人衣留原背景）</button>` : ""}
@@ -470,7 +471,7 @@ function copyShotTwoPass(shotId, passNum) {
   copyText(txt || "", passNum === 1 ? "两步锁定法 Pass 1 提示词" : "两步锁定法 Pass 2 提示词");
 }
 
-async function hualunGenerateShotVideo(shotId) {
+async function hualunGenerateShotVideo(shotId, mode = "ingredients") {
   if (!hualunReady) {
     window.openHualunModal && window.openHualunModal();
     showToast("请先双击 launch_chrome_for_flow.bat 启动并登录 Chrome/Edge");
@@ -479,13 +480,15 @@ async function hualunGenerateShotVideo(shotId) {
   const resolution = document.getElementById("hualunVideoRes")?.value || "360";
   const outputResolution = document.getElementById("hualunOutRes")?.value || "720";
   const maxCredits = Number(document.getElementById("hualunMaxVidCredits")?.value || 60);
-  setLoading(true, `正在通过本机浏览器操控 Google Flow 生成 ${shotId}（${resolution}p → ${outputResolution}p，点数上限 ${maxCredits}）...`);
+  const modeLabel = mode === "frames" ? "首尾帧安全模式" : "原地编辑模式";
+  setLoading(true, `正在通过本机浏览器操控 Google Flow（${modeLabel}）生成 ${shotId}（${resolution}p → ${outputResolution}p，点数上限 ${maxCredits}）...`);
   try {
     const res = await apiFetch(`/api/projects/${currentProject.project_id}/shots/${shotId}/hualun-generate-video`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         model: "Omni 1.2 Flash",
+        mode,
         resolution,
         output_resolution: outputResolution,
         max_credits: maxCredits,

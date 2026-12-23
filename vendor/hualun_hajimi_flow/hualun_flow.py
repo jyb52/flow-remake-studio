@@ -929,6 +929,8 @@ def watch(j,timeout):
             fresh=[r for r in current if belongs_to_job(j,r)]
         if not fresh:
             s=snapshot(j['tab'])
+            if re.search(r'prominent person|result was blocked|退还本次生成的费用',s,re.I):
+                j['status']='failed';j['reason']='This result was blocked because it may include a prominent person (Google Flow 安全拦截并已退还费用；不自动重试)';put(j);return j
             if re.search(r'生成失败|无法生成|生成出错|generation failed',s,re.I):
                 j['status']='failed';j['reason']='页面显示生成失败；不自动重试';put(j);return j
             j['status']='submitted';put(j)

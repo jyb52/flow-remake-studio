@@ -216,9 +216,90 @@ def test_two_pass_lock_and_multi_asset_binding() -> None:
             assert blocked_p2, "Combined Two-Pass credit guard failed to block Pass 2!"
 
 
+def test_frames_safe_mode_and_prominent_person_diagnosis() -> None:
+    """Verify mode='frames' uploads ONLY edited keyframes (zero source video) and prominent-person errors are translated."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pdir = Path(tmp)
+        (pdir / "edited_frames").mkdir()
+        (pdir / "shots").mkdir()
+        img = np.full((320, 180, 3), 160, dtype=np.uint8)
+        cv2.imwrite(str(pdir / "edited_frames" / "shot_01_edited_start.png"), img)
+        (pdir / "shots" / "shot_01_flow_input.mp4").write_bytes(b"fake_source_video")
+        fake_out = pdir / "downloaded_flow.mp4"
+        fake_out.write_bytes(b"fake_generated_video")
+
+        from app.models import ProjectData, ShotInfo
+
+        proj = ProjectData(
+            project_id="proj_test_frames",
+            name="FramesSafeTest",
+            shots=[
+                ShotInfo(
+                    index=1,
+                    shot_id="shot_01",
+                    start_sec=0.0,
+                    end_sec=4.0,
+                    duration_sec=4.0,
+                    start_frame_idx=0,
+                    end_frame_idx=96,
+                    flow_input_clip_path="shots/shot_01_flow_input.mp4",
+                    flow_input_duration_sec=4,
+                    edited_start_frame_path="edited_frames/shot_01_edited_start.png",
+                    flow_prompt_en="Edit video",
+                )
+            ],
+        )
+
+        recorded_calls: list[list[str]] = []
+
+        def fake_cli(args, **kwargs):
+            recorded_calls.append(list(args))
+            if args[0] == "quote":
+                return {"credits": 20, "model": "Omni 1.2 Flash", "fingerprint": "fp"}
+            if args[0] == "work":
+                return {"status": "delivered", "file": str(fake_out)}
+            return {"ok": True}
+
+        with mock.patch.object(hfe, "ensure_flow_project_tab", return_value="p1"), \
+             mock.patch.object(hfe, "run_hualun_cli", side_effect=fake_cli):
+            res = hfe.generate_shot_video_via_hualun(
+                proj, proj.shots[0], pdir, mode="frames", max_credits=60
+            )
+            assert res["rel_path"] == "flow_outputs/shot_01_flow.mp4"
+            assert res["mode"] == "frames"
+            assert (pdir / res["rel_path"]).exists()
+
+        # Verify configure used --mode frames, attach-file used --slot start, and source mp4 was NEVER uploaded
+        cfg = [c for c in recorded_calls if c[0] == "configure"][0]
+        assert "--mode" in cfg and cfg[cfg.index("--mode") + 1] == "frames"
+        attaches = [c for c in recorded_calls if c[0] == "attach-file"]
+        assert len(attaches) == 1
+        assert attaches[0][attaches[0].index("--slot") + 1] == "start"
+        assert "shot_01_edited_start.png" in attaches[0][attaches[0].index("--file") + 1]
+        assert not any("shot_01_flow_input.mp4" in " ".join(c) for c in recorded_calls)
+
+        # Verify prominent-person failure JSON is translated to clear Chinese guidance
+        fake_proc = mock.Mock(
+            returncode=0,
+            stdout=json.dumps({
+                "status": "failed",
+                "reason": "This result was blocked because it may include a prominent person",
+            }),
+            stderr="",
+        )
+        with mock.patch("subprocess.run", return_value=fake_proc):
+            got_err = ""
+            try:
+                hfe.run_hualun_cli(["work", "--request-id", "r1"])
+            except RuntimeError as e:
+                got_err = str(e)
+            assert "prominent person" in got_err and "首尾帧模式" in got_err, got_err
+
+
 if __name__ == "__main__":
     test_hualun_cli_protocol_with_mock_bridge()
     test_win_cdp_bridge_graceful_error_when_chrome_closed()
     test_credit_budget_guard_and_endpoints()
     test_two_pass_lock_and_multi_asset_binding()
-    print("✅ ALL HUALUN-FLOW ADAPTER, WINDOWS CDP BRIDGE, TWO-PASS & CREDIT-GUARD TESTS PASSED!")
+    test_frames_safe_mode_and_prominent_person_diagnosis()
+    print("✅ ALL HUALUN-FLOW ADAPTER, WINDOWS CDP BRIDGE, TWO-PASS, FRAMES-SAFE & CREDIT-GUARD TESTS PASSED!")
