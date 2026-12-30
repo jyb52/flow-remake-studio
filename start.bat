@@ -30,9 +30,9 @@ if not exist ".venv\Scripts\python.exe" (
     .venv\Scripts\pip.exe install -r requirements.txt
 )
 
-.venv\Scripts\python.exe -c "import playwright" >nul 2>nul
+.venv\Scripts\python.exe -c "import playwright, onnxruntime" >nul 2>nul
 if errorlevel 1 (
-    echo [更新] 检测到新版本依赖，正在补充安装 playwright 浏览器连接包...
+    echo [更新] 检测到新版本依赖，正在补充安装 playwright / onnxruntime 深度视频引擎...
     .venv\Scripts\pip.exe install -r requirements.txt -q
 )
 

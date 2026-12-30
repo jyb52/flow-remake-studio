@@ -98,6 +98,7 @@ class ShotInfo(BaseModel):
     transition_out: Optional[TransitionInfo] = None  # Transition from this shot -> next shot
 
     # Step 2: Keyframe anchor replacement (Nano Banana 3 / VTON)
+    look_id: Optional[str] = None           # Optional OutfitLook binding for multi-outfit rapid switching
     shot_note_zh: str = ""
     keyframe_prompt_en: str = ""
     keyframe_prompt_zh: str = ""
@@ -108,8 +109,12 @@ class ShotInfo(BaseModel):
     recommended_flow_model: str = "Omni Flash 1.2"
     recommended_flow_mode: FlowModeType = "omni_v2v"
     recommended_flow_duration: int = 5
+    depth_clip_path: Optional[str] = None   # Exact integer-sec silent grayscale Depth Map motion video (zero original face!)
     flow_prompt_en: str = ""
     flow_prompt_zh: str = ""
+    flow_depth_prompt_en: str = ""          # Depth-Lock mode prompt for Google Flow Omni 1.2 Flash
+    flow_depth_prompt_zh: str = ""          # Chinese / 4-part recombined depth prompt
+    breakdown_segment_zh: str = ""          # Per-shot 4-part structured script segment
     flow_pass1_prompt_en: str = ""          # Two-Pass 1:1 Lock Pass 1 (swap person+garment, keep original BG)
     flow_pass2_prompt_en: str = ""          # Two-Pass 1:1 Lock Pass 2 (swap BG only, keep new person+motion 100%)
     generated_clip_path: Optional[str] = None
@@ -118,8 +123,25 @@ class ShotInfo(BaseModel):
     qa: QAMetrics = Field(default_factory=QAMetrics)
 
 
+class OutfitLook(BaseModel):
+    """One outfit + clean background + white-BG full-body try-on look for multi-outfit dance/lookbook switching."""
+    look_id: str
+    name: str = "造型 1"
+    garment_image_path: Optional[str] = None
+    garment_desc: str = ""
+    background_image_path: Optional[str] = None
+    background_desc: str = ""
+    tryon_image_path: Optional[str] = None  # White-BG full-body try-on generated from [model + 3-view + 6-angle + garment]
+    tryon_prompt_en: str = ""
+    tryon_prompt_zh: str = ""
+    qa_verified: bool = False
+
+
 class ReplacementAssets(BaseModel):
     model_image_path: Optional[str] = None
+    three_view_sheet_path: Optional[str] = None   # Step 1 Foundation: 3:4 White-BG 3-View Turnaround Sheet
+    six_angle_sheet_path: Optional[str] = None    # Step 1 Foundation: 4:3 6-Angle Identity Sheet
+    identity_board_path: Optional[str] = None     # Auto-composited 3-in-1 Identity Anchor Board (saves Flow ingredient slots!)
     garment_front_path: Optional[str] = None
     garment_back_path: Optional[str] = None
     product_detail_path: Optional[str] = None
@@ -169,6 +191,15 @@ class ProjectData(BaseModel):
     min_shot_sec: float = 0.8
     shots: List[ShotInfo] = Field(default_factory=list)
     assets: ReplacementAssets = Field(default_factory=ReplacementAssets)
+    looks: List[OutfitLook] = Field(default_factory=list)
+    depth_full_video_path: Optional[str] = None
+    depth_engine_used: str = ""
+    structured_breakdown_raw: str = ""
+    structured_breakdown_recombined: str = ""
+    identity_three_view_prompt_en: str = ""
+    identity_three_view_prompt_zh: str = ""
+    identity_six_angle_prompt_en: str = ""
+    identity_six_angle_prompt_zh: str = ""
     render_settings: RenderSettings = Field(default_factory=RenderSettings)
     final_video_path: Optional[str] = None
     side_by_side_path: Optional[str] = None
@@ -189,6 +220,7 @@ class UpdateAssetsRequest(BaseModel):
 
 
 class UpdateShotRequest(BaseModel):
+    look_id: Optional[str] = None
     shot_note_zh: Optional[str] = None
     recommended_flow_model: Optional[str] = None
     recommended_flow_mode: Optional[FlowModeType] = None
@@ -197,5 +229,8 @@ class UpdateShotRequest(BaseModel):
     keyframe_prompt_zh: Optional[str] = None
     flow_prompt_en: Optional[str] = None
     flow_prompt_zh: Optional[str] = None
+    flow_depth_prompt_en: Optional[str] = None
+    flow_depth_prompt_zh: Optional[str] = None
     transition_type: Optional[TransitionType] = None
     transition_duration_ms: Optional[int] = None
+

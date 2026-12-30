@@ -247,11 +247,35 @@ function renderStep2() {
     garment_back: a.garment_back_path,
     product_detail: a.product_detail_path,
     background: a.background_image_path,
+    three_view_sheet: a.three_view_sheet_path,
+    six_angle_sheet: a.six_angle_sheet_path,
+    identity_board: a.identity_board_path,
   };
   Object.entries(assetMap).forEach(([key, rel]) => {
     const el = document.getElementById(`preview-${key}`);
-    el.innerHTML = rel ? `<img src="${fileUrl(rel)}" alt="${key}" />` : "点击上传图片";
+    if (!el) return;
+    if (rel) {
+      el.innerHTML = `<img src="${fileUrl(rel)}" alt="${key}" />`;
+    } else if (key === "identity_board") {
+      el.innerHTML = "拥有任意 2 张后自动合成";
+    } else if (key === "three_view_sheet" || key === "six_angle_sheet") {
+      el.innerHTML = "待生成或上传";
+    } else {
+      el.innerHTML = "点击上传图片";
+    }
   });
+
+  const boardDl = document.getElementById("downloadIdentityBoardLink");
+  if (boardDl) {
+    if (a.identity_board_path) {
+      boardDl.href = fileUrl(a.identity_board_path);
+      boardDl.classList.remove("hidden");
+    } else {
+      boardDl.classList.add("hidden");
+    }
+  }
+
+  renderLooksPool();
 
   const list = document.getElementById("step2ShotList");
   if (!p.shots.length) {
@@ -259,13 +283,24 @@ function renderStep2() {
     return;
   }
 
+  const looks = p.looks || [];
   list.innerHTML = p.shots
-    .map((s) => `
+    .map((s) => {
+      const lookOptions = [
+        `<option value="" ${!s.look_id ? "selected" : ""}>主穿搭素材（默认）</option>`,
+        ...looks.map(
+          (lk) =>
+            `<option value="${lk.look_id}" ${s.look_id === lk.look_id ? "selected" : ""}>👗 ${escapeHtml(lk.name)}${lk.tryon_image_path ? " (已试穿)" : ""}</option>`
+        ),
+      ].join("");
+
+      return `
       <div class="shot-card">
         <div class="shot-card-top">
-          <div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             <strong>镜头 ${String(s.index).padStart(2, "0")} (${s.shot_id})</strong>
             <span class="badge">${s.duration_sec.toFixed(2)}s · ${s.camera.motion_label_zh}</span>
+            ${looks.length ? `<label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;">绑定造型：<select onchange="updateShotLook('${s.shot_id}', this.value)" style="padding:3px 6px;font-size:12px;">${lookOptions}</select></label>` : ""}
           </div>
           <div class="inline-actions">
             <a class="btn btn-secondary btn-sm" href="${fileUrl(s.start_frame_path)}" download="${s.shot_id}_start.png">⬇️ 下载原片首帧</a>
@@ -307,8 +342,222 @@ function renderStep2() {
           </div>
         </div>
       </div>
+    `;
+    })
+    .join("");
+}
+
+function renderLooksPool() {
+  const looks = currentProject?.looks || [];
+  const badge = document.getElementById("looksCountBadge");
+  if (badge) badge.textContent = `共 ${looks.length} 套造型`;
+  const wrap = document.getElementById("looksContainer");
+  if (!wrap) return;
+  if (!looks.length) {
+    wrap.innerHTML = `<div class="empty-state" style="padding:18px;">暂无多套变装造型（单套穿搭可跳过；要做「睡衣→多套雪地穿搭」变装合集，点右上角「+ 添加一套穿搭造型」）</div>`;
+    return;
+  }
+
+  wrap.innerHTML = looks
+    .map((lk) => `
+      <div class="shot-card">
+        <div class="shot-card-top">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <strong>👗 ${escapeHtml(lk.name)}</strong>
+            <span class="badge badge-muted">${lk.look_id}</span>
+            <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;cursor:pointer;">
+              <input type="checkbox" ${lk.qa_verified ? "checked" : ""} onchange="updateLookField('${lk.look_id}', { qa_verified: this.checked })" />
+              ${lk.qa_verified ? "✅ 已核对版型/配饰/五官" : "待核对版型/配饰/五官"}
+            </label>
+          </div>
+          <div class="inline-actions">
+            <button type="button" class="btn btn-primary btn-sm" onclick="hualunGenerateLookTryOn('${lk.look_id}')">🌐 Flow 生成白底全身试穿图</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="copyLookTryOnPrompt('${lk.look_id}')">📋 复制试穿提示词</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="deleteOutfitLook('${lk.look_id}')">🗑️ 删除</button>
+          </div>
+        </div>
+        <div class="grid-3" style="margin-bottom:10px;">
+          <div class="frame-box" style="padding:8px;">
+            <div style="font-size:12px;margin-bottom:4px;">① 服装白底平铺套图（衣/裤/鞋/包/帽）</div>
+            <div class="asset-preview" style="height:140px;">${lk.garment_image_path ? `<img src="${fileUrl(lk.garment_image_path)}" />` : "点击下方上传"}</div>
+            <label class="btn btn-secondary btn-sm full-width" style="margin-top:6px;cursor:pointer;text-align:center;">上传服装白底图<input type="file" accept="image/*" hidden onchange="uploadLookAsset('${lk.look_id}', 'garment', this.files[0])" /></label>
+          </div>
+          <div class="frame-box" style="padding:8px;">
+            <div style="font-size:12px;margin-bottom:4px;">② 白底全身试穿上身效果图</div>
+            <div class="asset-preview" style="height:140px;">${lk.tryon_image_path ? `<img src="${fileUrl(lk.tryon_image_path)}" />` : "点击右上角 Flow 生成或上传"}</div>
+            <label class="btn btn-secondary btn-sm full-width" style="margin-top:6px;cursor:pointer;text-align:center;">手动上传试穿图<input type="file" accept="image/*" hidden onchange="uploadLookAsset('${lk.look_id}', 'tryon', this.files[0])" /></label>
+          </div>
+          <div class="frame-box" style="padding:8px;">
+            <div style="font-size:12px;margin-bottom:4px;">③ 干净实景背景图（无水印/进度条）</div>
+            <div class="asset-preview" style="height:140px;">${lk.background_image_path ? `<img src="${fileUrl(lk.background_image_path)}" />` : "点击下方上传"}</div>
+            <label class="btn btn-secondary btn-sm full-width" style="margin-top:6px;cursor:pointer;text-align:center;">上传干净背景图<input type="file" accept="image/*" hidden onchange="uploadLookAsset('${lk.look_id}', 'background', this.files[0])" /></label>
+          </div>
+        </div>
+        <div class="grid-3">
+          <div class="form-group" style="margin-bottom:0;">
+            <label>造型名称</label>
+            <input type="text" value="${escapeHtml(lk.name)}" onblur="updateLookField('${lk.look_id}', { name: this.value })" />
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>服装与配饰细节（鞋/包/帽/饰品）</label>
+            <input type="text" value="${escapeHtml(lk.garment_desc)}" placeholder="如：粉色缎面蕾丝睡衣+珍珠耳钉+白色人字拖" onblur="updateLookField('${lk.look_id}', { garment_desc: this.value })" />
+          </div>
+          <div class="form-group" style="margin-bottom:0;">
+            <label>对应实景背景描述</label>
+            <input type="text" value="${escapeHtml(lk.background_desc)}" placeholder="如：覆雪木屋咖啡馆前雪地、晴天蓝天飘雪" onblur="updateLookField('${lk.look_id}', { background_desc: this.value })" />
+          </div>
+        </div>
+      </div>
     `)
     .join("");
+}
+
+async function uploadDirectAsset(assetType, file) {
+  if (!file || !currentProject) return;
+  setLoading(true, `正在上传 ${assetType}...`);
+  try {
+    const fd = new FormData();
+    fd.append("asset_type", assetType);
+    fd.append("file", file);
+    currentProject = await apiFetch(`/api/projects/${currentProject.project_id}/assets/upload`, {
+      method: "POST",
+      body: fd,
+    });
+    showToast("素材已上传并自动刷新身份板与提示词！");
+    renderAll();
+  } catch (e) {
+    showToast("上传失败: " + e.message);
+  } finally {
+    setLoading(false);
+  }
+}
+
+function copyIdentityPrompt(sheetType) {
+  if (!currentProject) return;
+  const txt = sheetType === "six_angle"
+    ? currentProject.identity_six_angle_prompt_en
+    : currentProject.identity_three_view_prompt_en;
+  copyText(txt || "", sheetType === "six_angle" ? "六角度身份板提示词" : "白底三视图提示词");
+}
+
+async function hualunGenerateIdentitySheet(sheetType) {
+  if (!hualunReady) {
+    window.openHualunModal && window.openHualunModal();
+    showToast("请先双击 launch_chrome_for_flow.bat 启动并登录 Chrome/Edge");
+    return;
+  }
+  const model = document.getElementById("hualunImageModel")?.value || "Nano Banana 3";
+  const maxCredits = Number(document.getElementById("hualunMaxImgCredits")?.value || 20);
+  const label = sheetType === "six_angle" ? "六角度身份板 (4:3)" : "白底三视图 (3:4)";
+  setLoading(true, `正在通过本机浏览器操控 Google Flow (${model}) 生成「${label}」并自动合成三合一身份板...`);
+  try {
+    const res = await apiFetch(`/api/projects/${currentProject.project_id}/identity/hualun-generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sheet_type: sheetType, model, max_credits: maxCredits, own_media: true }),
+    });
+    currentProject = res.project || res;
+    showToast(`🧬 「${label}」生成完成（消耗 ${res.credits ?? 0} 点）！`);
+    renderAll();
+  } catch (e) {
+    showToast(`生成${label}中断: ` + e.message);
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function addOutfitLook() {
+  if (!currentProject) return;
+  const idx = (currentProject.looks?.length || 0) + 1;
+  const res = await apiFetch(`/api/projects/${currentProject.project_id}/looks`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: `造型 ${idx}` }),
+  });
+  currentProject = res.project || currentProject;
+  showToast(`已添加「造型 ${idx}」`);
+  renderAll();
+}
+
+async function updateLookField(lookId, payload) {
+  if (!currentProject) return;
+  currentProject = await apiFetch(`/api/projects/${currentProject.project_id}/looks/${lookId}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  renderAll();
+}
+
+async function deleteOutfitLook(lookId) {
+  if (!currentProject) return;
+  currentProject = await apiFetch(`/api/projects/${currentProject.project_id}/looks/${lookId}`, {
+    method: "DELETE",
+  });
+  showToast("已删除该套穿搭造型");
+  renderAll();
+}
+
+async function uploadLookAsset(lookId, role, file) {
+  if (!file || !currentProject) return;
+  setLoading(true, `正在上传 ${lookId} 的 ${role} 图片...`);
+  try {
+    const fd = new FormData();
+    fd.append("asset_role", role);
+    fd.append("file", file);
+    currentProject = await apiFetch(`/api/projects/${currentProject.project_id}/looks/${lookId}/upload`, {
+      method: "POST",
+      body: fd,
+    });
+    showToast("造型素材已保存并刷新提示词！");
+    renderAll();
+  } catch (e) {
+    showToast("上传失败: " + e.message);
+  } finally {
+    setLoading(false);
+  }
+}
+
+function copyLookTryOnPrompt(lookId) {
+  const lk = (currentProject?.looks || []).find((x) => x.look_id === lookId);
+  if (!lk) return;
+  copyText(lk.tryon_prompt_en || "", `${lk.name} 白底上身试穿提示词`);
+}
+
+async function hualunGenerateLookTryOn(lookId) {
+  if (!hualunReady) {
+    window.openHualunModal && window.openHualunModal();
+    showToast("请先双击 launch_chrome_for_flow.bat 启动并登录 Chrome/Edge");
+    return;
+  }
+  const model = document.getElementById("hualunImageModel")?.value || "Nano Banana 3";
+  const maxCredits = Number(document.getElementById("hualunMaxImgCredits")?.value || 20);
+  setLoading(true, `正在连线 [模特图 + 三视图 + 六角度身份板 + 服装图] 调 Flow 生成 ${lookId} 白底全身试穿图...`);
+  try {
+    const res = await apiFetch(`/api/projects/${currentProject.project_id}/looks/${lookId}/hualun-tryon`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model, max_credits: maxCredits, own_media: true }),
+    });
+    currentProject = res.project || res;
+    showToast(`👗 ${lookId} 白底全身试穿图生成完成（消耗 ${res.credits ?? 0} 点），请核对版型/配饰/五官！`);
+    renderAll();
+  } catch (e) {
+    showToast("生成试穿图中断: " + e.message);
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function updateShotLook(shotId, lookId) {
+  if (!currentProject) return;
+  currentProject = await apiFetch(`/api/projects/${currentProject.project_id}/shots/${shotId}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ look_id: lookId }),
+  });
+  showToast(`已更新 ${shotId} 绑定穿搭并刷新提示词`);
+  renderAll();
 }
 
 async function hualunEditFrame(shotId, role = "start") {
@@ -386,6 +635,25 @@ function renderStep3() {
   const doneCount = p.shots.filter((s) => s.generated_clip_path).length;
   document.getElementById("flowProgressBadge").textContent = `已回传 ${doneCount} / ${p.shots.length} 个镜头`;
 
+  const depthBadge = document.getElementById("depthEngineBadge");
+  const depthBox = document.getElementById("depthPreviewBox");
+  if (depthBadge && depthBox) {
+    if (p.depth_full_video_path) {
+      depthBadge.textContent = `已就绪 · ${p.depth_engine_used || "Depth Map"}`;
+      depthBadge.className = "badge badge-pass";
+      depthBox.innerHTML = `<video src="${fileUrl(p.depth_full_video_path)}" controls muted loop playsinline style="max-height:200px;width:100%;border-radius:8px;background:#000;"></video>`;
+    } else {
+      depthBadge.textContent = "未提取";
+      depthBadge.className = "badge badge-muted";
+      depthBox.innerHTML = "点击上方「🖤 一键提取深度黑白视频」生成全片与所有分镜的黑白深度动作视频";
+    }
+  }
+
+  const scriptArea = document.getElementById("recombinedScriptArea");
+  if (scriptArea) {
+    scriptArea.value = p.structured_breakdown_recombined || "";
+  }
+
   const dlLink = document.getElementById("downloadPackLink");
   if (p.task_pack_zip_path) {
     dlLink.href = fileUrl(p.task_pack_zip_path);
@@ -405,6 +673,8 @@ function renderStep3() {
       const qaBadge = s.qa && s.qa.checked
         ? `<span class="badge ${s.qa.passed ? "badge-pass" : "badge-warn"}">运镜还原 ${s.qa.camera_fidelity_score}分 · 锚点一致 ${s.qa.visual_anchor_score}分</span>`
         : `<span class="badge badge-muted">待生成/回传</span>`;
+      const lookObj = (p.looks || []).find((lk) => lk.look_id === s.look_id);
+      const lookBadge = lookObj ? `<span class="badge">👗 ${escapeHtml(lookObj.name)}</span>` : "";
 
       return `
         <div class="shot-card">
@@ -412,11 +682,15 @@ function renderStep3() {
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
               <strong>镜头 ${String(s.index).padStart(2, "0")} (${s.shot_id})</strong>
               <span class="badge">推荐：${s.recommended_flow_model} · ${s.recommended_flow_duration}s</span>
+              ${lookBadge}
               ${qaBadge}
             </div>
-            <div class="inline-actions">
+            <div class="inline-actions" style="flex-wrap:wrap;">
+              ${s.depth_clip_path
+                ? `<a class="btn btn-accent btn-sm" href="${fileUrl(s.depth_clip_path)}" download="${s.shot_id}_depth_flow_input.mp4">🖤 下载深度黑白片 (${s.flow_input_duration_sec || s.recommended_flow_duration}s)</a>`
+                : ""}
               ${s.flow_input_clip_path
-                ? `<a class="btn btn-accent btn-sm" href="${fileUrl(s.flow_input_clip_path)}" download="${s.shot_id}_flow_input.mp4">⬇️ 下载 Flow 整秒静音片 (${s.flow_input_duration_sec}s)</a>`
+                ? `<a class="btn btn-secondary btn-sm" href="${fileUrl(s.flow_input_clip_path)}" download="${s.shot_id}_flow_input.mp4">⬇️ 下载 Flow 整秒原片 (${s.flow_input_duration_sec}s)</a>`
                 : `<a class="btn btn-secondary btn-sm" href="${fileUrl(s.clip_path)}" download="${s.shot_id}.mp4">⬇️ 下载原单镜头</a>`}
               ${s.edited_start_frame_path
                 ? `<a class="btn btn-secondary btn-sm" href="${fileUrl(s.edited_start_frame_path)}" download="${s.shot_id}_edited_start.png">⬇️ 下载改后首帧</a>`
@@ -427,13 +701,13 @@ function renderStep3() {
           <div class="shot-card-grid">
             <div class="frame-compare">
               <div class="frame-box">
-                <video src="${fileUrl(s.clip_path)}" controls muted loop playsinline></video>
-                <div class="cap"><span>原镜头 (${s.duration_sec.toFixed(1)}s)</span></div>
+                <video src="${fileUrl(s.depth_clip_path || s.clip_path)}" controls muted loop playsinline></video>
+                <div class="cap"><span>${s.depth_clip_path ? "🖤 深度黑白动作参考" : `原镜头 (${s.duration_sec.toFixed(1)}s)`}</span></div>
               </div>
               <div class="frame-box">
                 ${s.generated_clip_path
                   ? `<video src="${fileUrl(s.generated_clip_path)}" controls muted loop playsinline></video>`
-                  : `<div style="height:160px;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:12px;padding:8px;">点击右侧「API 一键生成」<br/>或在 Flow 生成后回传 MP4</div>`}
+                  : `<div style="height:160px;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:12px;padding:8px;">点击右侧「🖤 深度黑白模式」<br/>或在 Flow 生成后回传 MP4</div>`}
                 <div class="cap">
                   <span>Flow / API 结果</span>
                   <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
@@ -445,16 +719,19 @@ function renderStep3() {
             </div>
 
             <div>
-              <div class="prompt-zh-note">${escapeHtml(s.flow_prompt_zh)}</div>
-              <textarea class="prompt-area" id="flow-prompt-${s.shot_id}">${escapeHtml(s.flow_prompt_en)}</textarea>
+              <div class="prompt-zh-note">${escapeHtml(s.flow_depth_prompt_zh || s.flow_prompt_zh)}</div>
+              <textarea class="prompt-area" id="flow-prompt-${s.shot_id}">${escapeHtml(s.flow_depth_prompt_en || s.flow_prompt_en)}</textarea>
               <div class="inline-actions" style="flex-wrap:wrap;">
-                <button class="btn btn-primary btn-sm" onclick="hualunGenerateShotVideo('${s.shot_id}', 'ingredients')">🌐 浏览器操控 Flow 生成</button>
-                <button class="btn btn-secondary btn-sm" onclick="hualunGenerateShotVideo('${s.shot_id}', 'frames')" title="不传原博主视频，仅用改好首帧/尾帧生成，规避原视频名人拦截">🎞️ 浏览器首尾帧模式（防名人拦截）</button>
+                <button class="btn btn-accent btn-sm" onclick="hualunGenerateShotVideo('${s.shot_id}', 'depth')" title="上传纯黑白深度动作视频+试穿/首帧+干净背景+三合一身份板，不含原博主脸，0名人拦截且100%锁舞步">🖤 浏览器深度黑白模式（防名人拦截·推荐）</button>
+                <button class="btn btn-primary btn-sm" onclick="hualunGenerateShotVideo('${s.shot_id}', 'ingredients')">🌐 浏览器原片模式</button>
+                <button class="btn btn-secondary btn-sm" onclick="hualunGenerateShotVideo('${s.shot_id}', 'ingredients', true)" title="Pass 1 先换人衣留原背景锁运镜 -> Pass 2 再换背景">⚡ Two-Pass 极致锁定</button>
+                <button class="btn btn-secondary btn-sm" onclick="hualunGenerateShotVideo('${s.shot_id}', 'frames')" title="不传任何视频，仅用改好首帧/尾帧生成">🎞️ 首尾帧模式</button>
+                <button class="btn btn-secondary btn-sm" onclick="copyText(document.getElementById('flow-prompt-${s.shot_id}').value, '深度锁定提示词')">📋 复制深度锁定提示词</button>
+                <button class="btn btn-secondary btn-sm" onclick="copyShotRawPrompt('${s.shot_id}')">📋 复制原片编辑词</button>
+                ${s.flow_pass1_prompt_en ? `<button class="btn btn-secondary btn-sm" onclick="copyShotTwoPass('${s.shot_id}', 1)">🔒 Pass 1 词</button>` : ""}
+                ${s.flow_pass2_prompt_en ? `<button class="btn btn-secondary btn-sm" onclick="copyShotTwoPass('${s.shot_id}', 2)">🌆 Pass 2 词</button>` : ""}
                 <button class="btn btn-secondary btn-sm" onclick="apiGenerateShotVideo('${s.shot_id}')">🎬 API 生成</button>
-                <button class="btn btn-accent btn-sm" onclick="copyText(document.getElementById('flow-prompt-${s.shot_id}').value, '单步原地编辑提示词')">📋 复制单步编辑提示词</button>
-                ${s.flow_pass1_prompt_en ? `<button class="btn btn-secondary btn-sm" onclick="copyShotTwoPass('${s.shot_id}', 1)">🔒 复制两步法 Pass 1（先换人衣留原背景）</button>` : ""}
-                ${s.flow_pass2_prompt_en ? `<button class="btn btn-secondary btn-sm" onclick="copyShotTwoPass('${s.shot_id}', 2)">🌆 复制两步法 Pass 2（同对话换背景）</button>` : ""}
-                <button class="btn btn-secondary btn-sm" onclick="savePromptEdit('${s.shot_id}', 'flow')">保存修改</button>
+                <button class="btn btn-secondary btn-sm" onclick="savePromptEdit('${s.shot_id}', 'depth')">保存修改</button>
               </div>
             </div>
           </div>
@@ -464,6 +741,12 @@ function renderStep3() {
     .join("");
 }
 
+function copyShotRawPrompt(shotId) {
+  const s = (currentProject?.shots || []).find((x) => x.shot_id === shotId);
+  if (!s) return;
+  copyText(s.flow_prompt_en || "", "原片原地编辑提示词");
+}
+
 function copyShotTwoPass(shotId, passNum) {
   const s = (currentProject?.shots || []).find((x) => x.shot_id === shotId);
   if (!s) return;
@@ -471,7 +754,43 @@ function copyShotTwoPass(shotId, passNum) {
   copyText(txt || "", passNum === 1 ? "两步锁定法 Pass 1 提示词" : "两步锁定法 Pass 2 提示词");
 }
 
-async function hualunGenerateShotVideo(shotId, mode = "ingredients") {
+async function extractDepthVideos() {
+  if (!currentProject) return;
+  setLoading(true, "正在提取全片与全部分镜的深度黑白动作视频（首次使用会自动缓存 Depth Anything V2 Small ONNX 模型，约 10-40 秒）...");
+  try {
+    const res = await apiFetch(`/api/projects/${currentProject.project_id}/extract-depth`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ allow_download: true, infer_stride: 2 }),
+    });
+    currentProject = res.project || currentProject;
+    showToast(`🖤 深度黑白视频提取完成（引擎：${res.engine}，共处理 ${res.shot_count} 个分镜）！`);
+    renderAll();
+  } catch (e) {
+    showToast("提取深度视频失败: " + e.message);
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function recombineStructuredScript() {
+  if (!currentProject) return;
+  setLoading(true, "正在执行 4 段式结构化视频解析并按你的新模特/多套穿搭/干净背景自动重组提示词...");
+  try {
+    const res = await apiFetch(`/api/projects/${currentProject.project_id}/recombine-script`, {
+      method: "POST",
+    });
+    currentProject = res.project || currentProject;
+    showToast(`🧠 4 段式重组脚本已生成（引擎：${res.engine}，更新 ${res.shots_updated} 个镜头）！`);
+    renderAll();
+  } catch (e) {
+    showToast("脚本重组失败: " + e.message);
+  } finally {
+    setLoading(false);
+  }
+}
+
+async function hualunGenerateShotVideo(shotId, mode = "depth", twoPass = false) {
   if (!hualunReady) {
     window.openHualunModal && window.openHualunModal();
     showToast("请先双击 launch_chrome_for_flow.bat 启动并登录 Chrome/Edge");
@@ -480,7 +799,9 @@ async function hualunGenerateShotVideo(shotId, mode = "ingredients") {
   const resolution = document.getElementById("hualunVideoRes")?.value || "360";
   const outputResolution = document.getElementById("hualunOutRes")?.value || "720";
   const maxCredits = Number(document.getElementById("hualunMaxVidCredits")?.value || 60);
-  const modeLabel = mode === "frames" ? "首尾帧安全模式" : "原地编辑模式";
+  const modeLabel = mode === "depth"
+    ? "🖤 深度黑白锁定模式"
+    : (mode === "frames" ? "🎞️ 首尾帧安全模式" : (twoPass ? "⚡ Two-Pass 极致锁定模式" : "🌐 原片原地编辑模式"));
   setLoading(true, `正在通过本机浏览器操控 Google Flow（${modeLabel}）生成 ${shotId}（${resolution}p → ${outputResolution}p，点数上限 ${maxCredits}）...`);
   try {
     const res = await apiFetch(`/api/projects/${currentProject.project_id}/shots/${shotId}/hualun-generate-video`, {
@@ -489,6 +810,7 @@ async function hualunGenerateShotVideo(shotId, mode = "ingredients") {
       body: JSON.stringify({
         model: "Omni 1.2 Flash",
         mode,
+        two_pass: twoPass,
         resolution,
         output_resolution: outputResolution,
         max_credits: maxCredits,
@@ -530,9 +852,14 @@ async function apiGenerateShotVideo(shotId) {
 }
 
 async function savePromptEdit(shotId, kind) {
-  const payload = kind === "keyframe"
-    ? { keyframe_prompt_en: document.getElementById(`kf-prompt-${shotId}`).value }
-    : { flow_prompt_en: document.getElementById(`flow-prompt-${shotId}`).value };
+  let payload;
+  if (kind === "keyframe") {
+    payload = { keyframe_prompt_en: document.getElementById(`kf-prompt-${shotId}`).value };
+  } else if (kind === "depth") {
+    payload = { flow_depth_prompt_en: document.getElementById(`flow-prompt-${shotId}`).value };
+  } else {
+    payload = { flow_prompt_en: document.getElementById(`flow-prompt-${shotId}`).value };
+  }
   currentProject = await apiFetch(`/api/projects/${currentProject.project_id}/shots/${shotId}`, {
     method: "PUT",
     headers: { "Content-Type": "application/json" },

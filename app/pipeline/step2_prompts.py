@@ -4,7 +4,7 @@ import json
 import math
 import zipfile
 from pathlib import Path
-from typing import Tuple
+from typing import Optional, Tuple
 
 from ..models import FlowModeType, ProjectData, ReplacementAssets, ShotInfo
 
@@ -181,34 +181,69 @@ def build_prompts_for_shot(shot: ShotInfo, assets: ReplacementAssets, total_shot
     return shot
 
 
-def generate_all_prompts(proj: ProjectData) -> ProjectData:
+def generate_all_prompts(proj: ProjectData, project_dir: Optional[Path] = None) -> ProjectData:
+    from .identity_and_looks import (
+        build_deterministic_structured_breakdown,
+        build_identity_foundation_prompts,
+        build_look_tryon_prompts,
+        build_shot_depth_prompts,
+        resolve_shot_look,
+    )
+
+    id_prompts = build_identity_foundation_prompts(proj.assets.model_desc)
+    proj.identity_three_view_prompt_en = id_prompts["three_view_en"]
+    proj.identity_three_view_prompt_zh = id_prompts["three_view_zh"]
+    proj.identity_six_angle_prompt_en = id_prompts["six_angle_en"]
+    proj.identity_six_angle_prompt_zh = id_prompts["six_angle_zh"]
+
+    for look in proj.looks:
+        t_en, t_zh = build_look_tryon_prompts(look, proj.assets.model_desc)
+        look.tryon_prompt_en = t_en
+        look.tryon_prompt_zh = t_zh
+
+    pdir = project_dir or Path(".")
     total = len(proj.shots)
     for shot in proj.shots:
-        build_prompts_for_shot(shot, proj.assets, total)
+        resolved = resolve_shot_look(proj, shot)
+        # Apply bound look's garment & background to an effective assets copy for this shot
+        eff_assets = proj.assets.model_copy(
+            update={
+                "garment_front_path": resolved["tryon_path"] or resolved["garment_path"],
+                "garment_desc": resolved["garment_desc"] or proj.assets.garment_desc,
+                "background_image_path": resolved["bg_path"],
+                "background_desc": resolved["bg_desc"] or proj.assets.background_desc,
+            }
+        )
+        build_prompts_for_shot(shot, eff_assets, total)
+        d_en, d_zh = build_shot_depth_prompts(proj, shot, pdir)
+        shot.flow_depth_prompt_en = d_en
+        shot.flow_depth_prompt_zh = d_zh
+
+    if not proj.structured_breakdown_recombined and proj.shots:
+        raw_txt, recomb_txt = build_deterministic_structured_breakdown(proj, pdir)
+        proj.structured_breakdown_raw = raw_txt
+        proj.structured_breakdown_recombined = recomb_txt
     return proj
 
 
 def export_flow_task_pack(proj: ProjectData, project_dir: Path) -> str:
-    """Bundle exact-integer Flow-ready inputs, original clips, keyframes, assets, JSON manifest, and 1:1 guide into a ZIP."""
+    """Bundle exact-integer Flow-ready inputs, depth motion clips, identity sheets, multi-looks, keyframes, assets, JSON manifest, and 1:1 guide into a ZIP."""
     zip_rel = f"exports/{proj.project_id}_google_flow_pack.zip"
     zip_abs = project_dir / zip_rel
     zip_abs.parent.mkdir(parents=True, exist_ok=True)
 
     guide_lines = [
-        f"# Google Flow 1:1 逐帧精准复刻操作清单 — {proj.name}",
+        f"# Google Flow 1:1 逐帧精准复刻 & 无限画布深度锁定操作清单 — {proj.name}",
         "",
         f"- 原视频：`{proj.video_meta.filename if proj.video_meta else '未知'}`（总时长 `{proj.video_meta.duration_sec if proj.video_meta else 0}s`，共 `{len(proj.shots)}` 个单镜头）",
-        f"- 目标品类：`{proj.assets.category}` | 画幅：`{proj.assets.aspect_ratio}`",
+        f"- 目标品类：`{proj.assets.category}` | 画幅：`{proj.assets.aspect_ratio}` | 深度引擎：`{proj.depth_engine_used or '未提取'}`",
         "",
-        "## ⚡ 为什么之前在 Flow 里动作/运镜会跑偏？请务必遵守以下 3 条铁律：",
-        "1. **必须传 `01_flow_ready_inputs/shot_XX_flow_input.mp4`（整秒静音版），不要传小数秒原片**：",
-        "   Google Flow 时长只能选整数秒（如 4s）。直接传 3.21s 原片会导致 Flow 把动作硬拉长成 4.0s，彻底破坏逐帧对齐！本工具已将每镜转为 **24fps + 去音轨 + 末尾静帧补齐至整秒**，回传第 4 步会自动裁回精确原时长并用 **DTW 光流逐帧对齐 + 运镜二次锁死**！",
-        "2. **只传 2 个文件（原视频 + 改好首帧），不要同时堆 4~5 张素材图**：",
-        "   改好的首帧 `shot_XX_edited_start.png` 里已经锁死了新模特 + 新服装 + 新背景。把模特/正面/背面/背景全塞进 Flow 会让 Omni 切入松散的「参考生视频」模式并重编动作；只传 `flow_input.mp4 + edited_start.png` 并用下方的极简「原地编辑指令（Edit in place... Keep everything else the same）」才能触发最强像素锁定！",
-        "3. **遇到复杂动作/大运镜，使用「两步锁定法（Two-Pass）」效果最稳（95%+ 还原）**：",
-        "   - **Pass 1**：上传 `shot_XX_flow_input.mp4` + `shot_XX_edited_start.png`，只换人换衣、**保留原背景一动不动**（原背景当刚体锚点，运镜锁死率极高）；",
-        "   - **Pass 2**：在 Flow **同一对话**里直接基于 Pass 1 成片追加 `03_replacement_assets/background.*` + `shot_XX_edited_start.png`，只换背景、**人物与动作一帧不变**！",
-        "4. **省积分技巧**：先在 Omni Flash 1.2 选 **360p** 测动作与运镜（仅 1/3 积分），确认 1:1 满意后再免费升 **1080p** 下载回传第 4 步！",
+        "## 🖤 无限画布 · 深度黑白锁定工作流（强烈推荐，0 名人拦截 + 100% 锁舞步动作）：",
+        "1. **先定人物底**：用 `00_定人物底提示词.txt` 在 Flow Nano Banana 3 生成「白底三视图 (3:4)」和「六角度身份板 (4:3)」，合成 `03_replacement_assets/identity_board.png`（1 个槽位锁全脸与头身比）。",
+        "2. **多套白底上身试穿**：连线 `[模特图 + 三视图 + 六角度身份板 + 单套服装白底图]` 生成白底全身试穿图（`05_multi_looks/`），核对版型/配饰/五官无误。",
+        "3. **用深度黑白动作视频代替原博主视频**：上传 `01_depth_motion_inputs/shot_XX_depth_flow_input.mp4`（整秒静音深度黑白图，不含原博主脸）+ `edited_start.png`（或 `look_XX_tryon.png`）+ 干净背景图 + `identity_board.png`，使用下方「步骤 3C（深度黑白锁定提示词）」在 Omni 1.2 Flash 生成！",
+        "4. **传统原片 1:1 编辑 / Two-Pass 锁定法**：依然完整保留在 `01_flow_ready_inputs/` 与步骤 3A / 3B 中，可按镜头自由切换！",
+        "5. **省积分技巧**：先在 Omni Flash 1.2 选 **360p** 测动作与服装（仅 1/3 积分），满意后再免费升 **1080p** 下载回传第 4 步！",
         "",
         "---",
         "",
@@ -218,27 +253,61 @@ def export_flow_task_pack(proj: ProjectData, project_dir: Path) -> str:
         "project_id": proj.project_id,
         "name": proj.name,
         "assets": proj.assets.model_dump(),
+        "looks": [lk.model_dump() for lk in proj.looks],
+        "depth_full_video_path": proj.depth_full_video_path,
+        "depth_engine_used": proj.depth_engine_used,
         "shots": [],
     }
 
     with zipfile.ZipFile(zip_abs, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        # 1. Replacement assets
+        # 1. Replacement & Identity Foundation assets
         for field_name, label in [
             ("model_image_path", "model"),
+            ("three_view_sheet_path", "identity_three_view"),
+            ("six_angle_sheet_path", "identity_six_angle"),
+            ("identity_board_path", "identity_board"),
             ("garment_front_path", "garment_front"),
             ("garment_back_path", "garment_back"),
             ("product_detail_path", "product_detail"),
             ("background_image_path", "background"),
         ]:
-            rel = getattr(proj.assets, field_name)
+            rel = getattr(proj.assets, field_name, None)
             if rel and (project_dir / rel).exists():
                 ext = Path(rel).suffix
                 zf.write(project_dir / rel, f"03_replacement_assets/{label}{ext}")
 
-        # 2. Per-shot Flow-ready clips, original clips, keyframes, edited frames & guide
+        # 1B. Multi-outfit lookbook pool
+        for lk in proj.looks:
+            for attr, tag in [
+                ("garment_image_path", "garment"),
+                ("background_image_path", "background"),
+                ("tryon_image_path", "tryon"),
+            ]:
+                rel = getattr(lk, attr, None)
+                if rel and (project_dir / rel).exists():
+                    zf.write(project_dir / rel, f"05_multi_looks/{lk.look_id}_{tag}{Path(rel).suffix}")
+
+        # 1C. Full-video grayscale depth reference + scripts
+        if proj.depth_full_video_path and (project_dir / proj.depth_full_video_path).exists():
+            zf.write(project_dir / proj.depth_full_video_path, "01_depth_motion_inputs/depth_full.mp4")
+
+        if proj.identity_three_view_prompt_en or proj.identity_six_angle_prompt_en:
+            zf.writestr(
+                "00_定人物底提示词.txt",
+                "=== 白底三视图 (3:4, 2K) ===\n"
+                + proj.identity_three_view_prompt_zh + "\n\n" + proj.identity_three_view_prompt_en
+                + "\n\n=== 六角度身份板 (4:3, 2K) ===\n"
+                + proj.identity_six_angle_prompt_zh + "\n\n" + proj.identity_six_angle_prompt_en + "\n",
+            )
+        if proj.structured_breakdown_recombined:
+            zf.writestr("00_四段式重组总脚本.txt", proj.structured_breakdown_recombined)
+
+        # 2. Per-shot Flow-ready clips, depth clips, original clips, keyframes, edited frames & guide
         for shot in proj.shots:
             if shot.flow_input_clip_path and (project_dir / shot.flow_input_clip_path).exists():
                 zf.write(project_dir / shot.flow_input_clip_path, f"01_flow_ready_inputs/{shot.shot_id}_flow_input.mp4")
+            if shot.depth_clip_path and (project_dir / shot.depth_clip_path).exists():
+                zf.write(project_dir / shot.depth_clip_path, f"01_depth_motion_inputs/{shot.shot_id}_depth_flow_input.mp4")
             if shot.clip_path and (project_dir / shot.clip_path).exists():
                 zf.write(project_dir / shot.clip_path, f"01_original_shots/{shot.shot_id}.mp4")
             for kf_attr, suffix in [
@@ -259,8 +328,9 @@ def export_flow_task_pack(proj: ProjectData, project_dir: Path) -> str:
 
             guide_lines.extend([
                 f"## 镜头 {shot.index:02d}（`{shot.shot_id}` | {shot.start_sec:.2f}s → {shot.end_sec:.2f}s | 有效时长 {shot.duration_sec:.2f}s → Flow 整秒输入 `{shot.recommended_flow_duration}s`）",
-                f"- **原片运镜**：{shot.camera.motion_label_zh}（`{shot.camera.motion_type}`）",
-                f"- **上传到 Flow 的文件**：`01_flow_ready_inputs/{shot.shot_id}_flow_input.mp4` + `04_edited_keyframes/{shot.shot_id}_edited_start.png`",
+                f"- **原片运镜**：{shot.camera.motion_label_zh}（`{shot.camera.motion_type}`） | **绑定造型**：`{shot.look_id or '主造型'}`",
+                f"- **深度模式推荐文件**：`01_depth_motion_inputs/{shot.shot_id}_depth_flow_input.mp4` + `04_edited_keyframes/{shot.shot_id}_edited_start.png`（或试穿图）+ `identity_board.png`",
+                f"- **原片原地编辑文件**：`01_flow_ready_inputs/{shot.shot_id}_flow_input.mp4` + `04_edited_keyframes/{shot.shot_id}_edited_start.png`",
                 f"- **Flow 时长设置**：必须严格设为 **`{shot.recommended_flow_duration}s`**",
                 f"- **末尾转场**：{shot.transition_out.label_zh if shot.transition_out else '片尾结束'}",
                 "",
@@ -269,7 +339,12 @@ def export_flow_task_pack(proj: ProjectData, project_dir: Path) -> str:
                 shot.keyframe_prompt_en,
                 "```",
                 "",
-                "### 步骤 3A（单步极速 1:1）：Google Flow 原地编辑提示词",
+                "### 步骤 3C（🖤 深度黑白锁定模式 — 防名人拦截 + 100% 锁肢体动作，推荐）",
+                "```text",
+                shot.flow_depth_prompt_en or shot.flow_prompt_en,
+                "```",
+                "",
+                "### 步骤 3A（单步极速 1:1）：Google Flow 原片原地编辑提示词",
                 "```text",
                 shot.flow_prompt_en,
                 "```",
@@ -293,17 +368,20 @@ def export_flow_task_pack(proj: ProjectData, project_dir: Path) -> str:
 
             manifest["shots"].append({
                 "shot_id": shot.shot_id,
+                "look_id": shot.look_id,
                 "start_sec": shot.start_sec,
                 "end_sec": shot.end_sec,
                 "duration_sec": shot.duration_sec,
                 "flow_input_duration_sec": shot.flow_input_duration_sec,
                 "flow_pad_tail_sec": shot.flow_pad_tail_sec,
+                "depth_clip_path": shot.depth_clip_path,
                 "camera": shot.camera.model_dump(),
                 "transition_out": shot.transition_out.model_dump() if shot.transition_out else None,
                 "recommended_flow_model": shot.recommended_flow_model,
                 "recommended_flow_mode": shot.recommended_flow_mode,
                 "recommended_flow_duration": shot.recommended_flow_duration,
                 "keyframe_prompt_en": shot.keyframe_prompt_en,
+                "flow_depth_prompt_en": shot.flow_depth_prompt_en,
                 "flow_prompt_en": shot.flow_prompt_en,
                 "flow_pass1_prompt_en": shot.flow_pass1_prompt_en,
                 "flow_pass2_prompt_en": shot.flow_pass2_prompt_en,

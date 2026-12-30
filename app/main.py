@@ -12,15 +12,18 @@ from pydantic import BaseModel
 
 from .models import (
     AnalyzeRequest,
+    OutfitLook,
     ProjectData,
     RenderSettings,
     TransitionInfo,
     UpdateAssetsRequest,
     UpdateShotRequest,
 )
+from .pipeline.depth_extractor import generate_project_depth_videos
 from .pipeline.gemini_engine import (
     DEFAULT_IMAGE_MODEL,
     DEFAULT_VIDEO_MODEL,
+    analyze_and_recombine_structured_script,
     enrich_shot_prompts_with_vlm,
     generate_edited_keyframe_via_api,
     generate_shot_video_via_api,
@@ -32,9 +35,12 @@ from .pipeline.gemini_engine import (
 )
 from .pipeline.hualun_flow_engine import (
     edit_keyframe_via_hualun,
+    generate_identity_sheet_via_hualun,
+    generate_look_tryon_via_hualun,
     generate_shot_video_via_hualun,
     get_hualun_status,
 )
+from .pipeline.identity_and_looks import build_identity_board
 from .pipeline.step1_analyzer import TRANSITION_LABELS, analyze_video_step1
 from .pipeline.step2_prompts import export_flow_task_pack, generate_all_prompts
 from .pipeline.step4_assembler import assemble_final_video
@@ -52,7 +58,7 @@ from .storage import (
 
 app = FastAPI(
     title="Flow Remake Studio — Google Flow 1:1 真人穿搭/带货视频复刻工作台",
-    version="1.1.0",
+    version="2.0.0",
 )
 
 app.add_middleware(
@@ -266,6 +272,8 @@ def api_upload_asset(
 ):
     field_map = {
         "model": "model_image_path",
+        "three_view_sheet": "three_view_sheet_path",
+        "six_angle_sheet": "six_angle_sheet_path",
         "garment_front": "garment_front_path",
         "garment_back": "garment_back_path",
         "product_detail": "product_detail_path",
@@ -280,7 +288,9 @@ def api_upload_asset(
     rel_path = f"assets/{asset_type}{ext}"
     _save_upload(file, pdir / rel_path)
     setattr(proj.assets, field_map[asset_type], rel_path)
-    generate_all_prompts(proj)
+    if asset_type in ("model", "three_view_sheet", "six_angle_sheet"):
+        build_identity_board(proj, pdir)
+    generate_all_prompts(proj, project_dir=pdir)
     save_project(proj)
     return proj.model_dump()
 
@@ -288,6 +298,7 @@ def api_upload_asset(
 @app.put("/api/projects/{project_id}/assets")
 def api_update_assets(project_id: str, req: UpdateAssetsRequest):
     proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
     if req.model_desc is not None:
         proj.assets.model_desc = req.model_desc
     if req.garment_desc is not None:
@@ -296,7 +307,7 @@ def api_update_assets(project_id: str, req: UpdateAssetsRequest):
         proj.assets.background_desc = req.background_desc
     if req.category is not None:
         proj.assets.category = req.category
-    generate_all_prompts(proj)
+    generate_all_prompts(proj, project_dir=pdir)
     save_project(proj)
     return proj.model_dump()
 
@@ -403,10 +414,17 @@ def api_vlm_enrich_prompts(project_id: str):
 @app.put("/api/projects/{project_id}/shots/{shot_id}")
 def api_update_shot(project_id: str, shot_id: str, req: UpdateShotRequest):
     proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
     shot = next((s for s in proj.shots if s.shot_id == shot_id), None)
     if not shot:
         raise HTTPException(status_code=404, detail="镜头不存在")
 
+    look_changed = False
+    if req.look_id is not None:
+        new_look = req.look_id.strip() or None
+        if new_look != shot.look_id:
+            shot.look_id = new_look
+            look_changed = True
     if req.shot_note_zh is not None:
         shot.shot_note_zh = req.shot_note_zh
     if req.recommended_flow_model is not None:
@@ -415,6 +433,8 @@ def api_update_shot(project_id: str, shot_id: str, req: UpdateShotRequest):
         shot.recommended_flow_mode = req.recommended_flow_mode
     if req.recommended_flow_duration is not None:
         shot.recommended_flow_duration = req.recommended_flow_duration
+    if look_changed:
+        generate_all_prompts(proj, project_dir=pdir)
     if req.keyframe_prompt_en is not None:
         shot.keyframe_prompt_en = req.keyframe_prompt_en
     if req.keyframe_prompt_zh is not None:
@@ -423,6 +443,10 @@ def api_update_shot(project_id: str, shot_id: str, req: UpdateShotRequest):
         shot.flow_prompt_en = req.flow_prompt_en
     if req.flow_prompt_zh is not None:
         shot.flow_prompt_zh = req.flow_prompt_zh
+    if req.flow_depth_prompt_en is not None:
+        shot.flow_depth_prompt_en = req.flow_depth_prompt_en
+    if req.flow_depth_prompt_zh is not None:
+        shot.flow_depth_prompt_zh = req.flow_depth_prompt_zh
 
     if req.transition_type is not None:
         if shot.transition_out is None:
@@ -448,7 +472,7 @@ def api_update_shot(project_id: str, shot_id: str, req: UpdateShotRequest):
 def api_export_flow_pack(project_id: str):
     proj = load_project(project_id)
     pdir = get_project_dir(project_id)
-    generate_all_prompts(proj)
+    generate_all_prompts(proj, project_dir=pdir)
     zip_rel = export_flow_task_pack(proj, pdir)
     proj.task_pack_zip_path = zip_rel
     save_project(proj)
@@ -586,7 +610,7 @@ class HualunEditFrameRequest(BaseModel):
 
 class HualunGenerateVideoRequest(BaseModel):
     model: str = "Omni 1.2 Flash"
-    mode: Literal["ingredients", "frames"] = "ingredients"
+    mode: Literal["ingredients", "frames", "depth"] = "ingredients"
     resolution: Literal["360", "720"] = "360"
     output_resolution: Literal["360", "720", "1080"] = "720"
     max_credits: int = 60
@@ -595,6 +619,39 @@ class HualunGenerateVideoRequest(BaseModel):
     two_pass: bool = False
     run_vlm_qa: bool = True
     tab: Optional[str] = None
+
+
+class HualunIdentitySheetRequest(BaseModel):
+    sheet_type: Literal["three_view", "six_angle"] = "three_view"
+    model: str = "Nano Banana 3"
+    max_credits: int = 20
+    own_media: bool = True
+    tab: Optional[str] = None
+
+
+class CreateLookRequest(BaseModel):
+    name: str = ""
+    garment_desc: str = ""
+    background_desc: str = ""
+
+
+class UpdateLookRequest(BaseModel):
+    name: Optional[str] = None
+    garment_desc: Optional[str] = None
+    background_desc: Optional[str] = None
+    qa_verified: Optional[bool] = None
+
+
+class HualunTryOnRequest(BaseModel):
+    model: str = "Nano Banana 3"
+    max_credits: int = 20
+    own_media: bool = True
+    tab: Optional[str] = None
+
+
+class ExtractDepthRequest(BaseModel):
+    allow_download: bool = True
+    infer_stride: int = 2
 
 
 @app.get("/api/hualun/status")
@@ -627,6 +684,7 @@ def api_hualun_edit_frame(project_id: str, shot_id: str, req: HualunEditFrameReq
         shot.edited_end_frame_path = res["rel_path"]
     else:
         shot.edited_start_frame_path = res["rel_path"]
+    generate_all_prompts(proj, project_dir=pdir)
     save_project(proj)
     return {"credits": res["credits"], "tab": res["tab"], "project": proj.model_dump()}
 
@@ -660,4 +718,164 @@ def api_hualun_generate_video(project_id: str, shot_id: str, req: HualunGenerate
     vlm_hook = run_gemini_vlm_qa if (req.run_vlm_qa and get_api_key()) else None
     shot.qa = evaluate_shot_qa(proj, shot, pdir, vlm_hook=vlm_hook)
     save_project(proj)
+    return {"credits": res["credits"], "tab": res["tab"], "mode": res.get("mode", req.mode), "project": proj.model_dump()}
+
+
+# ─────────────────────────── v2.0 Infinite-Canvas: Identity, Multi-Looks, Depth & 4-Part Script ───────────────────────────
+
+@app.post("/api/projects/{project_id}/identity/hualun-generate")
+def api_hualun_identity_sheet(project_id: str, req: HualunIdentitySheetRequest):
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    try:
+        res = generate_identity_sheet_via_hualun(
+            project=proj,
+            project_dir=pdir,
+            sheet_type=req.sheet_type,
+            model=req.model,
+            max_credits=req.max_credits,
+            own_media=req.own_media,
+            tab=req.tab,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=sanitize_error(e))
+    generate_all_prompts(proj, project_dir=pdir)
+    save_project(proj)
     return {"credits": res["credits"], "tab": res["tab"], "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/looks")
+def api_create_look(project_id: str, req: CreateLookRequest):
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    next_idx = len(proj.looks) + 1
+    existing_ids = {lk.look_id for lk in proj.looks}
+    while f"look_{next_idx:02d}" in existing_ids:
+        next_idx += 1
+    look_id = f"look_{next_idx:02d}"
+    look = OutfitLook(
+        look_id=look_id,
+        name=req.name.strip() or f"造型 {next_idx}",
+        garment_desc=req.garment_desc.strip(),
+        background_desc=req.background_desc.strip(),
+    )
+    proj.looks.append(look)
+    generate_all_prompts(proj, project_dir=pdir)
+    save_project(proj)
+    return {"look": look.model_dump(), "project": proj.model_dump()}
+
+
+@app.put("/api/projects/{project_id}/looks/{look_id}")
+def api_update_look(project_id: str, look_id: str, req: UpdateLookRequest):
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    look = next((lk for lk in proj.looks if lk.look_id == look_id), None)
+    if not look:
+        raise HTTPException(status_code=404, detail="穿搭造型不存在")
+    if req.name is not None:
+        look.name = req.name.strip() or look.name
+    if req.garment_desc is not None:
+        look.garment_desc = req.garment_desc
+    if req.background_desc is not None:
+        look.background_desc = req.background_desc
+    if req.qa_verified is not None:
+        look.qa_verified = req.qa_verified
+    generate_all_prompts(proj, project_dir=pdir)
+    save_project(proj)
+    return proj.model_dump()
+
+
+@app.delete("/api/projects/{project_id}/looks/{look_id}")
+def api_delete_look(project_id: str, look_id: str):
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    proj.looks = [lk for lk in proj.looks if lk.look_id != look_id]
+    for s in proj.shots:
+        if s.look_id == look_id:
+            s.look_id = None
+    generate_all_prompts(proj, project_dir=pdir)
+    save_project(proj)
+    return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/looks/{look_id}/upload")
+def api_upload_look_asset(
+    project_id: str,
+    look_id: str,
+    asset_role: str = Form(...),
+    file: UploadFile = File(...),
+):
+    role_map = {
+        "garment": "garment_image_path",
+        "background": "background_image_path",
+        "tryon": "tryon_image_path",
+    }
+    if asset_role not in role_map:
+        raise HTTPException(status_code=400, detail=f"不支持的造型素材类型: {asset_role}")
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    look = next((lk for lk in proj.looks if lk.look_id == look_id), None)
+    if not look:
+        raise HTTPException(status_code=404, detail="穿搭造型不存在")
+    ext = Path(file.filename or "img.png").suffix.lower() or ".png"
+    rel_path = f"looks/{look_id}_{asset_role}{ext}"
+    _save_upload(file, pdir / rel_path)
+    setattr(look, role_map[asset_role], rel_path)
+    generate_all_prompts(proj, project_dir=pdir)
+    save_project(proj)
+    return proj.model_dump()
+
+
+@app.post("/api/projects/{project_id}/looks/{look_id}/hualun-tryon")
+def api_hualun_look_tryon(project_id: str, look_id: str, req: HualunTryOnRequest):
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    look = next((lk for lk in proj.looks if lk.look_id == look_id), None)
+    if not look:
+        raise HTTPException(status_code=404, detail="穿搭造型不存在")
+    try:
+        res = generate_look_tryon_via_hualun(
+            project=proj,
+            look=look,
+            project_dir=pdir,
+            model=req.model,
+            max_credits=req.max_credits,
+            own_media=req.own_media,
+            tab=req.tab,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=sanitize_error(e))
+    generate_all_prompts(proj, project_dir=pdir)
+    save_project(proj)
+    return {"credits": res["credits"], "tab": res["tab"], "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/extract-depth")
+def api_extract_depth(project_id: str, req: ExtractDepthRequest = ExtractDepthRequest()):
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    try:
+        res = generate_project_depth_videos(
+            project=proj,
+            project_dir=pdir,
+            allow_download=req.allow_download,
+            infer_stride=req.infer_stride,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=sanitize_error(e))
+    generate_all_prompts(proj, project_dir=pdir)
+    save_project(proj)
+    return {**res, "project": proj.model_dump()}
+
+
+@app.post("/api/projects/{project_id}/recombine-script")
+def api_recombine_script(project_id: str):
+    proj = load_project(project_id)
+    pdir = get_project_dir(project_id)
+    try:
+        res = analyze_and_recombine_structured_script(project=proj, project_dir=pdir)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=sanitize_error(e))
+    save_project(proj)
+    return {**res, "project": proj.model_dump()}
+

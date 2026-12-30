@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Any, List, Optional
 
-from ..models import ProjectData, ShotInfo
+from ..models import OutfitLook, ProjectData, ShotInfo
 from ..storage import BASE_DIR
 
 HUALUN_SCRIPT = BASE_DIR / "vendor" / "hualun_hajimi_flow" / "hualun_flow.py"
@@ -282,11 +282,21 @@ def edit_keyframe_via_hualun(
     #    Image 2: for Shot 2+, prefer Shot 1's edited anchor (cross-shot identity + lighting lock) if enabled,
     #             otherwise target model headshot
     #    Image 3: target garment front (or garment back when editing an end/turn frame if provided)
-    #    Image 4: target background (or product_detail / garment_back when keeping original background)
+    #    Image 1: original shot keyframe (pose & framing template)
+    #    Image 2: 3-in-1 identity board OR prev cross-shot anchor OR target model
+    #    Image 3: look's verified try-on photo OR garment front/back
+    #    Image 4: look's clean background OR global background
+    from .identity_and_looks import resolve_shot_look
+
+    resolved = resolve_shot_look(project, shot)
     raw_refs: List[Path] = [project_dir / src_rel]
     prev_anchor = (
         next(
-            (s.edited_start_frame_path for s in project.shots if s.index < shot.index and s.edited_start_frame_path),
+            (
+                s.edited_start_frame_path
+                for s in project.shots
+                if s.index < shot.index and s.edited_start_frame_path and s.look_id == shot.look_id
+            ),
             None,
         )
         if cross_shot_anchor
@@ -294,19 +304,25 @@ def edit_keyframe_via_hualun(
     )
     if prev_anchor and (project_dir / prev_anchor).exists():
         raw_refs.append(project_dir / prev_anchor)
+    elif project.assets.identity_board_path and (project_dir / project.assets.identity_board_path).exists():
+        raw_refs.append(project_dir / project.assets.identity_board_path)
     elif project.assets.model_image_path and (project_dir / project.assets.model_image_path).exists():
         raw_refs.append(project_dir / project.assets.model_image_path)
 
     primary_garment = (
         project.assets.garment_back_path
-        if (role == "end" and project.assets.garment_back_path and (project_dir / project.assets.garment_back_path).exists())
-        else project.assets.garment_front_path
+        if (role == "end" and not resolved["look_id"] and project.assets.garment_back_path and (project_dir / project.assets.garment_back_path).exists())
+        else (resolved["tryon_path"] or resolved["garment_path"])
     )
     if primary_garment and (project_dir / primary_garment).exists():
-        raw_refs.append(project_dir / primary_garment)
+        cand = project_dir / primary_garment
+        if cand not in raw_refs:
+            raw_refs.append(cand)
 
-    if project.assets.background_image_path and (project_dir / project.assets.background_image_path).exists():
-        raw_refs.append(project_dir / project.assets.background_image_path)
+    if resolved["bg_path"] and (project_dir / resolved["bg_path"]).exists():
+        cand = project_dir / resolved["bg_path"]
+        if cand not in raw_refs:
+            raw_refs.append(cand)
     elif len(raw_refs) < 4:
         for extra_attr in ("product_detail_path", "garment_back_path", "model_image_path"):
             rel = getattr(project.assets, extra_attr, None)
@@ -372,6 +388,191 @@ def edit_keyframe_via_hualun(
         "tab": active_tab,
         "request_id": req_id,
         "asset_id": work_res.get("asset") if isinstance(work_res, dict) else None,
+    }
+
+
+def _run_image_gen_via_hualun(
+    *,
+    active_tab: str,
+    project_dir: Path,
+    raw_refs: List[Path],
+    prompt_text: str,
+    aspect: str,
+    req_id: str,
+    model: str,
+    max_credits: int,
+    own_media: bool,
+    cdp_url: str,
+) -> dict[str, Any]:
+    """Shared credit-guarded Nano Banana image generation helper for identity sheets & multi-look try-on."""
+    run_hualun_cli(["clear-ingredients", "--tab", active_tab], cdp_url=cdp_url)
+    run_hualun_cli(
+        ["configure", "--tab", active_tab, "--kind", "image", "--model", model, "--aspect", aspect, "--count", "1"],
+        cdp_url=cdp_url,
+    )
+    ref_files = _attach_and_select_ingredients(
+        active_tab=active_tab,
+        files=raw_refs[:4],
+        project_dir=project_dir,
+        tag=req_id,
+        own_media=own_media,
+        cdp_url=cdp_url,
+    )
+    quote_obj = run_hualun_cli(["quote", "--tab", active_tab], cdp_url=cdp_url)
+    credits = int(quote_obj.get("credits", 0)) if isinstance(quote_obj, dict) else 0
+    if credits > max_credits:
+        raise RuntimeError(f"点数超出安全上限：当前 Flow 报价需消耗 {credits} 点，超过设定上限 {max_credits} 点，已拦截未提交！")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        q_file = Path(tmp) / "quote.json"
+        p_file = Path(tmp) / "prompt.txt"
+        q_file.write_text(json.dumps(quote_obj, ensure_ascii=False), encoding="utf-8")
+        p_file.write_text(prompt_text, encoding="utf-8")
+        enq_args = [
+            "enqueue",
+            "--tab", active_tab,
+            "--prompt-file", str(p_file),
+            "--quote-file", str(q_file),
+            "--approve-credits", str(credits),
+            "--request-id", req_id,
+        ]
+        for fp in ref_files:
+            enq_args += ["--ingredient-file", str(fp.resolve())]
+        run_hualun_cli(enq_args, cdp_url=cdp_url)
+
+    work_res = run_hualun_cli(["work", "--timeout", "240", "--request-id", req_id], cdp_url=cdp_url, timeout=320)
+    downloaded = _extract_result_file(work_res)
+    if not downloaded:
+        raise RuntimeError(f"hualun-flow 未返回已下载图片文件，状态: {work_res}")
+    return {
+        "downloaded": downloaded,
+        "credits": credits,
+        "request_id": req_id,
+        "asset_id": work_res.get("asset") if isinstance(work_res, dict) else None,
+    }
+
+
+def generate_identity_sheet_via_hualun(
+    project: ProjectData,
+    project_dir: Path,
+    sheet_type: str = "three_view",
+    model: str = "Nano Banana 3",
+    max_credits: int = 20,
+    own_media: bool = True,
+    tab: Optional[str] = None,
+    cdp_url: str = DEFAULT_CDP_URL,
+) -> dict[str, Any]:
+    """
+    Stage 1 (`定人物底`): Generate 3:4 White-BG 3-View Turnaround (`three_view`) or 4:3 6-Angle Identity Sheet
+    (`six_angle`) from the single uploaded model portrait, then auto-composite `assets/identity_board.png`.
+    """
+    from .identity_and_looks import build_identity_board, build_identity_foundation_prompts
+
+    if not project.assets.model_image_path or not (project_dir / project.assets.model_image_path).exists():
+        raise FileNotFoundError("请先上传「新模特参考图」再生成三视图或六角度身份板")
+
+    is_six = sheet_type == "six_angle"
+    prompts = build_identity_foundation_prompts(project.assets.model_desc)
+    prompt_text = (
+        (project.identity_six_angle_prompt_en or prompts["six_angle_en"])
+        if is_six
+        else (project.identity_three_view_prompt_en or prompts["three_view_en"])
+    )
+    aspect = "4:3" if is_six else "3:4"
+    active_tab = ensure_flow_project_tab(tab_override=tab, cdp_url=cdp_url)
+    req_id = f"id_{'6a' if is_six else '3v'}_{project.project_id[-6:]}_{uuid.uuid4().hex[:6]}"
+
+    res = _run_image_gen_via_hualun(
+        active_tab=active_tab,
+        project_dir=project_dir,
+        raw_refs=[project_dir / project.assets.model_image_path],
+        prompt_text=prompt_text,
+        aspect=aspect,
+        req_id=req_id,
+        model=model,
+        max_credits=max_credits,
+        own_media=own_media,
+        cdp_url=cdp_url,
+    )
+    out_rel = f"assets/identity_{'six_angle' if is_six else 'three_view'}{res['downloaded'].suffix or '.png'}"
+    out_abs = project_dir / out_rel
+    out_abs.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(res["downloaded"], out_abs)
+
+    if is_six:
+        project.assets.six_angle_sheet_path = out_rel
+    else:
+        project.assets.three_view_sheet_path = out_rel
+    board_rel = build_identity_board(project, project_dir)
+    return {
+        "rel_path": out_rel,
+        "identity_board_path": board_rel,
+        "credits": res["credits"],
+        "tab": active_tab,
+        "request_id": req_id,
+    }
+
+
+def generate_look_tryon_via_hualun(
+    project: ProjectData,
+    look: OutfitLook,
+    project_dir: Path,
+    model: str = "Nano Banana 3",
+    max_credits: int = 20,
+    own_media: bool = True,
+    tab: Optional[str] = None,
+    cdp_url: str = DEFAULT_CDP_URL,
+) -> dict[str, Any]:
+    """
+    Stage 2 (`白底全身试穿上身效果图`): Wire `[model + 3-view + 6-angle + look.garment_image]` (max 4 ingredients)
+    into Google Flow Nano Banana 3 (3:4) to generate a studio white-BG full-body try-on photo for pre-video QA.
+    """
+    from .identity_and_looks import build_look_tryon_prompts
+
+    if not look.garment_image_path or not (project_dir / look.garment_image_path).exists():
+        raise FileNotFoundError(f"请先为「{look.name}」上传服装白底平铺套图")
+
+    raw_refs: List[Path] = []
+    for rel in (
+        project.assets.model_image_path,
+        project.assets.three_view_sheet_path,
+        project.assets.six_angle_sheet_path,
+        look.garment_image_path,
+    ):
+        if rel and (project_dir / rel).exists():
+            cand = project_dir / rel
+            if cand not in raw_refs:
+                raw_refs.append(cand)
+
+    t_en, t_zh = build_look_tryon_prompts(look, project.assets.model_desc)
+    prompt_text = look.tryon_prompt_en or t_en
+    look.tryon_prompt_en = prompt_text
+    look.tryon_prompt_zh = look.tryon_prompt_zh or t_zh
+
+    active_tab = ensure_flow_project_tab(tab_override=tab, cdp_url=cdp_url)
+    req_id = f"tryon_{project.project_id[-6:]}_{look.look_id}_{uuid.uuid4().hex[:6]}"
+    res = _run_image_gen_via_hualun(
+        active_tab=active_tab,
+        project_dir=project_dir,
+        raw_refs=raw_refs[:4],
+        prompt_text=prompt_text,
+        aspect="3:4",
+        req_id=req_id,
+        model=model,
+        max_credits=max_credits,
+        own_media=own_media,
+        cdp_url=cdp_url,
+    )
+    out_rel = f"looks/{look.look_id}_tryon{res['downloaded'].suffix or '.png'}"
+    out_abs = project_dir / out_rel
+    out_abs.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(res["downloaded"], out_abs)
+    look.tryon_image_path = out_rel
+    return {
+        "rel_path": out_rel,
+        "credits": res["credits"],
+        "tab": active_tab,
+        "request_id": req_id,
     }
 
 
@@ -547,24 +748,106 @@ def generate_shot_video_via_hualun(
 ) -> dict[str, Any]:
     """
     Drive local logged-in Google Flow via `hualun-flow`:
+      - `mode="depth"` (Infinite-Canvas Depth-Lock): Uploads `shot_XX_depth_flow_input.mp4` (grayscale 3D depth map,
+        ZERO original blogger face!) + `edited_start` or `look_tryon` + clean background + `identity_board.png`.
+        Eliminates source-video prominent-person blocks while locking 100% body choreography & hand gestures!
       - `mode="frames"`: Uploads ONLY `shot_XX_edited_start.png` (+ optional `shot_XX_edited_end.png`) with ZERO
-        third-party source video uploaded — safe fallback when the original video's face triggers Flow's prominent-person block.
-      - `mode="ingredients"` (default): Strict 1:1 In-Place Video Editing:
-          - Single-pass (default): Uploads `shot_XX_flow_input.mp4` + `shot_XX_edited_start` (+ optional `garment_back`).
-          - Two-pass (`two_pass=True`, when custom background is set):
-              Pass 1: swaps model + outfit ONLY while keeping original background rigid (99% camera & pose lock).
-              Pass 2: feeds Pass 1 output + background image + edited start frame to swap background ONLY (99% skeleton lock).
+        third-party source video uploaded.
+      - `mode="ingredients"` (default): Strict 1:1 In-Place Video Editing using original `shot_XX_flow_input.mp4`
+        (single-pass or `two_pass=True`).
       - Strictly enforces total `credits <= max_credits` across all passes before submitting!
     """
     if resolution not in ("360", "720"):
         resolution = "360"
     if output_resolution not in ("360", "720", "1080"):
         output_resolution = resolution
-    active_mode = "frames" if mode == "frames" else "ingredients"
+    active_mode = mode if mode in ("ingredients", "frames", "depth") else "ingredients"
 
     active_tab = ensure_flow_project_tab(tab_override=tab, cdp_url=cdp_url)
     aspect = project.assets.aspect_ratio if project.assets.aspect_ratio in ("16:9", "9:16") else "9:16"
     dur_int = int(max(3, min(15, shot.flow_input_duration_sec or shot.recommended_flow_duration or round(shot.duration_sec))))
+
+    if active_mode == "depth":
+        from .depth_extractor import extract_depth_video
+        from .identity_and_looks import build_shot_depth_prompts, resolve_shot_look
+
+        depth_rel = shot.depth_clip_path
+        if not depth_rel or not (project_dir / depth_rel).exists():
+            src_clip_rel = shot.flow_input_clip_path or shot.clip_path
+            if not src_clip_rel or not (project_dir / src_clip_rel).exists():
+                raise FileNotFoundError(f"缺少镜头 {shot.shot_id} 的原视频片段，无法提取深度黑白视频")
+            depth_rel = f"shots/{shot.shot_id}_depth_flow_input.mp4"
+            _, engine_used = extract_depth_video(
+                src_video=project_dir / src_clip_rel,
+                out_mp4=project_dir / depth_rel,
+                target_fps=24.0,
+                max_width=540,
+                pad_to_exact_sec=dur_int,
+            )
+            shot.depth_clip_path = depth_rel
+            project.depth_engine_used = engine_used
+
+        resolved = resolve_shot_look(project, shot)
+        depth_refs: List[Path] = [project_dir / depth_rel]
+        # Slot 2: real-scene edited start OR white-BG try-on photo OR garment flat-lay
+        visual_anchor_rel = (
+            shot.edited_start_frame_path
+            if (shot.edited_start_frame_path and (project_dir / shot.edited_start_frame_path).exists())
+            else (resolved["tryon_path"] or resolved["garment_path"])
+        )
+        if visual_anchor_rel and (project_dir / visual_anchor_rel).exists():
+            depth_refs.append(project_dir / visual_anchor_rel)
+        # Slot 3: clean background image (for look or global)
+        if resolved["bg_path"] and (project_dir / resolved["bg_path"]).exists():
+            cand = project_dir / resolved["bg_path"]
+            if cand not in depth_refs:
+                depth_refs.append(cand)
+        # Slot 4: 3-in-1 identity board (or model portrait) for rock-solid face & head-to-body ratio
+        id_rel = (
+            project.assets.identity_board_path
+            if (project.assets.identity_board_path and (project_dir / project.assets.identity_board_path).exists())
+            else project.assets.model_image_path
+        )
+        if id_rel and (project_dir / id_rel).exists() and len(depth_refs) < 4:
+            cand = project_dir / id_rel
+            if cand not in depth_refs:
+                depth_refs.append(cand)
+
+        d_en, d_zh = build_shot_depth_prompts(project, shot, project_dir)
+        depth_prompt = shot.flow_depth_prompt_en or d_en
+        shot.flow_depth_prompt_en = depth_prompt
+        shot.flow_depth_prompt_zh = shot.flow_depth_prompt_zh or d_zh
+
+        req_id = f"vid_{project.project_id[-6:]}_{shot.shot_id}_dp_{uuid.uuid4().hex[:6]}"
+        res = _submit_single_video_edit_pass(
+            active_tab=active_tab,
+            project_dir=project_dir,
+            raw_refs=depth_refs[:4],
+            prompt_text=depth_prompt,
+            req_id=req_id,
+            model=model,
+            aspect=aspect,
+            resolution=resolution,
+            output_resolution=output_resolution,
+            dur_int=dur_int,
+            max_credits=max_credits,
+            own_media=own_media,
+            cdp_url=cdp_url,
+        )
+        out_rel = f"flow_outputs/{shot.shot_id}_flow.mp4"
+        out_abs = project_dir / out_rel
+        out_abs.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(res["downloaded"], out_abs)
+        return {
+            "rel_path": out_rel,
+            "credits": int(res["credits"]),
+            "two_pass": False,
+            "mode": "depth",
+            "depth_clip_path": depth_rel,
+            "tab": active_tab,
+            "request_id": req_id,
+            "asset_id": res.get("asset_id"),
+        }
 
     if active_mode == "frames":
         if not shot.edited_start_frame_path or not (project_dir / shot.edited_start_frame_path).exists():

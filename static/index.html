@@ -288,6 +288,58 @@
 
       <div class="card mt-16">
         <div class="card-header">
+          <h2>2A-1. 🧬 定人物底：白底三视图 (3:4) + 六角度身份板 (4:3) → 自动拼三合一身份板</h2>
+          <span class="badge">先定人底再换装，360°转头/跳舞绝不崩脸串模</span>
+        </div>
+        <div class="tip-box" style="margin-top:0;margin-bottom:12px;">
+          <strong>💡 爆款穿搭博主核心秘诀：</strong>上传上方「新模特参考图」后，先用 Flow <code>Nano Banana 3</code> 分别生成<strong>白底三视图</strong>（锁肩线/腰线/头身比）与<strong>六角度身份板</strong>（锁360°五官发型）。生成后本工具自动将 3 张拼成 1 张 <code>identity_board.png</code>，只占 Google Flow <b>1 个素材槽位</b>即可全片锁脸！
+        </div>
+        <div class="grid-3">
+          <div class="frame-box" style="padding:10px;">
+            <div style="font-weight:600;margin-bottom:6px;">① 白底三视图（3:4 锁身材头身比）</div>
+            <div id="preview-three_view_sheet" class="asset-preview" style="height:170px;">待生成或上传</div>
+            <div class="inline-actions" style="margin-top:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-primary btn-sm" onclick="hualunGenerateIdentitySheet('three_view')">🌐 Flow 生成</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="copyIdentityPrompt('three_view')">📋 复制提示词</button>
+              <label class="btn btn-secondary btn-sm" style="cursor:pointer;">上传<input type="file" accept="image/*" hidden onchange="uploadDirectAsset('three_view_sheet', this.files[0])" /></label>
+            </div>
+          </div>
+          <div class="frame-box" style="padding:10px;">
+            <div style="font-weight:600;margin-bottom:6px;">② 六角度身份板（4:3 锁360°五官发型）</div>
+            <div id="preview-six_angle_sheet" class="asset-preview" style="height:170px;">待生成或上传</div>
+            <div class="inline-actions" style="margin-top:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-primary btn-sm" onclick="hualunGenerateIdentitySheet('six_angle')">🌐 Flow 生成</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="copyIdentityPrompt('six_angle')">📋 复制提示词</button>
+              <label class="btn btn-secondary btn-sm" style="cursor:pointer;">上传<input type="file" accept="image/*" hidden onchange="uploadDirectAsset('six_angle_sheet', this.files[0])" /></label>
+            </div>
+          </div>
+          <div class="frame-box" style="padding:10px;">
+            <div style="font-weight:600;margin-bottom:6px;">③ 自动合成 · 三合一身份锚定板</div>
+            <div id="preview-identity_board" class="asset-preview" style="height:170px;">拥有任意 2 张后自动合成</div>
+            <div class="inline-actions" style="margin-top:8px;flex-wrap:wrap;">
+              <a id="downloadIdentityBoardLink" class="btn btn-accent btn-sm hidden" download="identity_board.png">⬇️ 下载三合一身份板</a>
+              <span class="hint" style="margin:0;">生成视频时自动挂入 Flow 槽位</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="card-header">
+          <h2>2A-2. 👗 多套穿搭试穿池（支持「睡衣素颜 → 雪地多套穿搭」丝滑变装合集）</h2>
+          <div class="header-actions">
+            <button type="button" class="btn btn-accent btn-sm" onclick="addOutfitLook()">+ 添加一套穿搭造型</button>
+            <span id="looksCountBadge" class="badge badge-muted">共 0 套造型</span>
+          </div>
+        </div>
+        <div class="tip-box" style="margin-top:0;margin-bottom:12px;">
+          <strong>📌 使用方法：</strong>单套穿搭可直接用上方「2A 主素材」；要做<strong>多套连换变装</strong>（例如 镜头1=居家睡衣、镜头2=雪地格纹大衣、镜头3=白色羽绒服、镜头4=黑色外套），在这里添加多套造型并分别生成<strong>白底全身试穿图</strong>，核对版型/配饰/五官无误后，在下方每个镜头下拉绑定对应造型即可！
+        </div>
+        <div id="looksContainer" class="shot-cards"></div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="card-header">
           <h2>2B. 逐镜首帧锚定（Nano Banana 3 / Pro 改首帧）</h2>
           <div class="header-actions">
             <button id="apiVlmEnrichBtn" class="btn btn-primary btn-sm">🧠 VLM 看图反推分镜动作（免费层可用）</button>
@@ -296,12 +348,12 @@
           </div>
         </div>
         <div class="tip-box">
-          <strong>📌 两种操作方式：</strong>① 已配置 Gemini API 时，直接点「✨ API 一键改此首帧」全自动生成；② 使用 Google Flow 网页积分时，下载「原片首帧」+ 复制提示词到 flow.google.com 图片模式生成后传回。
+          <strong>📌 两种操作方式：</strong>① 已配置 Gemini API 时，直接点「✨ API 一键改此首帧」全自动生成；② 使用 Google Flow 网页积分时，点击「🌐 浏览器操控 Flow 改首帧」或下载原片首帧+复制提示词到 flow.google.com 生成后传回。
         </div>
         <div id="step2ShotList" class="shot-cards"></div>
         <div class="panel-footer">
           <button class="btn btn-secondary" onclick="goToStep(1)">← 返回第 1 步</button>
-          <button class="btn btn-primary" onclick="goToStep(3)">下一步：导出 Google Flow 任务包或 API 生成视频 →</button>
+          <button class="btn btn-primary" onclick="goToStep(3)">下一步：深度黑白提取 &amp; Google Flow 生成视频 →</button>
         </div>
       </div>
     </section>
@@ -310,7 +362,39 @@
     <section id="step-3" class="step-panel">
       <div class="card highlight-card">
         <div class="card-header">
-          <h2>3A. Google Flow 任务包导出 / Gemini API 一键全自动生成</h2>
+          <h2>3A. 🖤 深度黑白动作视频 + 4 段式结构化脚本重组（防名人拦截 · 100% 锁舞步动作）</h2>
+          <div class="header-actions">
+            <button type="button" id="extractDepthBtn" class="btn btn-accent" onclick="extractDepthVideos()">🖤 一键提取深度黑白视频 (Depth Map)</button>
+            <button type="button" id="recombineScriptBtn" class="btn btn-primary" onclick="recombineStructuredScript()">🧠 生成 4 段式解析 &amp; 自动重组提示词</button>
+          </div>
+        </div>
+        <div class="tip-box" style="margin-top:0;margin-bottom:12px;">
+          <strong>🔥 为什么「深度黑白模式」在 Google Flow 里最稳？</strong><br/>
+          将原抖音视频转为<strong>纯黑白 3D 深度视频（Depth Map）</strong>后上传给 Flow：<b>100% 锁定原片肢体舞步、手势节奏与镜头远近</b>，同时<b>彻底剥离原博主真实人脸、原衣服与水印</b>——从根源杜绝原视频触发 <code>prominent person</code> 名人拦截与串脸问题！
+        </div>
+        <div class="grid-2">
+          <div class="frame-box" style="padding:10px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <strong>全片深度黑白动作预览</strong>
+              <span id="depthEngineBadge" class="badge badge-muted">未提取</span>
+            </div>
+            <div id="depthPreviewBox" style="min-height:160px;display:flex;align-items:center;justify-content:center;color:#64748b;font-size:12px;">
+              点击上方「🖤 一键提取深度黑白视频」生成全片与所有分镜的黑白深度动作视频
+            </div>
+          </div>
+          <div class="frame-box" style="padding:10px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <strong>4 段式结构化重组总脚本（摘要 / 全局锚点 / 分场景 / 分镜生成稿）</strong>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="copyText(document.getElementById('recombinedScriptArea').value, '4段式重组总脚本')">📋 复制总脚本</button>
+            </div>
+            <textarea id="recombinedScriptArea" class="prompt-area" style="height:170px;" placeholder="点击「🧠 生成 4 段式解析 & 自动重组提示词」自动按你的新模特、多套试穿穿搭与干净背景重组全套脚本..."></textarea>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt-16">
+        <div class="card-header">
+          <h2>3A-2. Google Flow 任务包导出 / Gemini API 一键全自动生成</h2>
           <div class="header-actions">
             <button id="apiRunAllBtn" class="btn btn-primary">🚀 API 一键全自动跑完（第2→3→4步）</button>
             <button id="exportPackBtn" class="btn btn-accent">📦 导出 Google Flow 任务包 (.zip)</button>
@@ -319,8 +403,8 @@
         </div>
         <div class="flow-tips-grid">
           <div class="mini-tip">
-            <strong>① 选对模型</strong>
-            <p>运镜/动作复杂镜头选 <b>Omni Flash 1.2</b>（上传原单镜头作参考 + 改后首帧）；慢推拉镜头可用 <b>Frames to Video（首尾帧）</b>。</p>
+            <strong>① 🖤 首选深度黑白模式</strong>
+            <p>点下方 <b>🖤 浏览器深度黑白模式</b>：上传 <code>depth_flow_input.mp4 + 试穿/改后首帧 + 干净背景 + 三合一身份板</code>，0 名人拦截且动作丝滑还原！</p>
           </div>
           <div class="mini-tip">
             <strong>② 360p 省积分法</strong>
@@ -417,6 +501,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=1.5.1"></script>
+  <script src="/static/app.js?v=2.0.0"></script>
 </body>
 </html>

@@ -713,3 +713,165 @@ def run_gemini_vlm_qa(
         return (res.output_text or "").strip()[:320]
     except Exception as e:
         return f"VLM 质检跳过: {sanitize_error(e)}"
+
+
+# ─────────────────────────── v2.0: 4-Part Video Breakdown & Multi-Outfit Recombination ───────────────────────────
+
+def analyze_and_recombine_structured_script(
+    project: ProjectData,
+    project_dir: Path,
+    api_key: Optional[str] = None,
+) -> dict:
+    """
+    Replicates the infinite-canvas 4-part structured breakdown + prompt recombination workflow using
+    Free-Tier-friendly `gemini-3.5-flash`:
+      1. Reads representative keyframes of every shot from the source video + every uploaded OutfitLook's
+         try-on photo & clean background photo.
+      2. Produces the exact 4-part script (`【一、视频和摘要】` / `【二、全局设定】` / `【三、分场景设定】` / `【四、分镜生成稿】`)
+         already recombined with the user's new model, outfits, accessories, and clean backgrounds while keeping
+         the original second-by-second choreography, hand gestures, facial expressions, and transitions intact.
+      3. Extracts concise per-shot action notes & Depth-Lock prompts for Google Flow Omni 1.2 Flash.
+      4. Falls back cleanly to deterministic structured breakdown if Gemini API is unavailable.
+    """
+    from .identity_and_looks import (
+        build_deterministic_structured_breakdown,
+        build_shot_depth_prompts,
+        resolve_shot_look,
+    )
+
+    if not project.shots:
+        raise ValueError("请先在第 1 步完成原视频拆镜分析")
+
+    key = get_api_key(api_key)
+    if not key:
+        raw_txt, recomb_txt = build_deterministic_structured_breakdown(project, project_dir)
+        project.structured_breakdown_raw = raw_txt
+        project.structured_breakdown_recombined = recomb_txt
+        for s in project.shots:
+            s.flow_depth_prompt_en, s.flow_depth_prompt_zh = build_shot_depth_prompts(project, s, project_dir)
+        return {"engine": "offline_template", "recombined_script": recomb_txt, "shots_updated": len(project.shots)}
+
+    def _encode_thumb(path: Path, max_side: int = 448) -> Optional[dict]:
+        if not path.exists():
+            return None
+        im = cv2.imread(str(path))
+        if im is None:
+            return None
+        h, w = im.shape[:2]
+        scale = min(1.0, float(max_side) / max(1, h, w))
+        if scale < 1.0:
+            im = cv2.resize(im, (max(32, int(w * scale)), max(32, int(h * scale))), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", im, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+        if not ok:
+            return None
+        return {"type": "image", "data": base64.b64encode(buf.tobytes()).decode("utf-8"), "mime_type": "image/jpeg"}
+
+    parts: List[dict] = []
+    # Attach start & end keyframes of up to 8 shots so VLM sees exact dance moves, gestures, and rhythm
+    shot_lines: List[str] = []
+    for s in project.shots[:8]:
+        res = resolve_shot_look(project, s)
+        for role_label, rel in [("首帧", s.start_frame_path), ("中帧", s.mid_frame_path)]:
+            if rel:
+                thumb = _encode_thumb(project_dir / rel, max_side=384)
+                if thumb:
+                    parts.append({"type": "text", "text": f"[原视频 {s.shot_id} {role_label} ({s.start_sec:.1f}s-{s.end_sec:.1f}s)]"})
+                    parts.append(thumb)
+        trans_zh = s.transition_out.label_zh if s.transition_out else "结尾定格"
+        shot_lines.append(
+            f"- {s.shot_id} ({s.start_sec:.1f}s-{s.end_sec:.1f}s, {s.duration_sec:.1f}s, 运镜={s.camera.motion_label_zh}, "
+            f"转场={trans_zh}) -> 目标穿搭=「{res['look_name']}」({res['garment_desc']}) / 目标背景=「{res['bg_desc']}」"
+        )
+
+    # Attach uploaded try-on / garment & background references so VLM accurately describes every detail (buttons, collar, bag, shoes, snow/room)
+    if project.looks:
+        for lk in project.looks[:6]:
+            ref_img = lk.tryon_image_path or lk.garment_image_path
+            if ref_img:
+                thumb = _encode_thumb(project_dir / ref_img, max_side=448)
+                if thumb:
+                    parts.append({"type": "text", "text": f"[新穿搭参考 {lk.look_id} ({lk.name})]"})
+                    parts.append(thumb)
+            if lk.background_image_path:
+                thumb = _encode_thumb(project_dir / lk.background_image_path, max_side=448)
+                if thumb:
+                    parts.append({"type": "text", "text": f"[新干净背景 {lk.look_id} ({lk.name})]"})
+                    parts.append(thumb)
+    else:
+        for lbl, rel in [("新模特图", project.assets.model_image_path), ("新服装图", project.assets.garment_front_path), ("新背景图", project.assets.background_image_path)]:
+            if rel:
+                thumb = _encode_thumb(project_dir / rel, max_side=448)
+                if thumb:
+                    parts.append({"type": "text", "text": f"[{lbl}]"})
+                    parts.append(thumb)
+
+    instruction = (
+        "你是顶级爆款女装/穿搭 AI 视频分镜导演。上面给你提供了：\n"
+        "1) 参考原视频每个镜头的首帧/中帧（用于看清原片的精确手势、肢体舞步、表情、头身倾斜与景别）；\n"
+        "2) 用户上传的新模特/多套白底上身试穿效果图与干净实景背景图。\n\n"
+        "镜头与穿搭映射表：\n" + "\n".join(shot_lines) + "\n\n"
+        "请严格按照以下格式完成「视频拆解 + 提示词重组」，直接输出一个 JSON 对象（不要用 markdown 代码块包裹）：\n"
+        "{\n"
+        '  "recombined_script": "完整的中文四段式重组脚本，必须严格包含四个标题：【一、视频和摘要】、【二、全局设定】（含【角色固定锚点】【服装造型锚点】【场景固定锚点】【视觉风格锚点】【声音锚点】）、【三、分场景设定】、【四、分镜生成稿】（逐镜按秒拆解动作、手势、表情、机位、光影、转场与一致性约束；所有服装细节、配饰、鞋包与场景均已100%替换为上面新素材里的真实细节，而肢体动作与节奏100%保留原视频）",\n'
+        '  "shots": [\n'
+        '    {"shot_id": "shot_01", "choreo_zh": "20-45字精准中文逐秒动作/手势/表情描述", "choreo_en": "concise English second-by-second body choreography, hand gesture, and expression cue for Google Flow Omni 1.2 Flash", "segment_zh": "该镜头在【四、分镜生成稿】里的完整中文段落"}\n'
+        "  ]\n"
+        "}"
+    )
+    parts.append({"type": "text", "text": instruction})
+
+    client = _make_client(api_key=key, timeout_ms=90_000)
+    try:
+        res = _call_interaction_with_retry(
+            client,
+            {"model": DEFAULT_VLM_FAST_MODEL, "input": parts},
+            fallback_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+            max_retries=2,
+            task_label="4段式视频解析与提示词重组",
+        )
+        raw_out = (res.output_text or "").strip()
+        # Strip accidental code fences
+        cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_out, flags=re.S).strip()
+        import json as _json
+        data = _json.loads(cleaned)
+        recomb_script = str(data.get("recombined_script") or "").strip()
+        shot_items = {str(it.get("shot_id")): it for it in (data.get("shots") or []) if isinstance(it, dict)}
+
+        if recomb_script:
+            project.structured_breakdown_recombined = recomb_script
+            if not project.structured_breakdown_raw:
+                project.structured_breakdown_raw = recomb_script
+
+        updated = 0
+        for s in project.shots:
+            info = shot_items.get(s.shot_id)
+            if info:
+                if info.get("choreo_zh"):
+                    s.shot_note_zh = str(info["choreo_zh"]).strip()[:180]
+                if info.get("segment_zh"):
+                    s.breakdown_segment_zh = str(info["segment_zh"]).strip()
+                updated += 1
+            d_en, d_zh = build_shot_depth_prompts(project, s, project_dir)
+            if info and info.get("choreo_en"):
+                d_en = d_en.replace("No dialogue, no background music.", f"Second-by-second choreography: {str(info['choreo_en']).strip()}. No dialogue, no background music.")
+            s.flow_depth_prompt_en = d_en
+            s.flow_depth_prompt_zh = d_zh
+
+        return {
+            "engine": DEFAULT_VLM_FAST_MODEL,
+            "recombined_script": project.structured_breakdown_recombined,
+            "shots_updated": updated,
+        }
+    except Exception as e:
+        raw_txt, recomb_txt = build_deterministic_structured_breakdown(project, project_dir)
+        project.structured_breakdown_raw = raw_txt
+        project.structured_breakdown_recombined = recomb_txt
+        for s in project.shots:
+            s.flow_depth_prompt_en, s.flow_depth_prompt_zh = build_shot_depth_prompts(project, s, project_dir)
+        return {
+            "engine": "offline_template",
+            "warning": sanitize_error(e),
+            "recombined_script": recomb_txt,
+            "shots_updated": len(project.shots),
+        }
+
